@@ -173,12 +173,17 @@ class DetailScreen(OcduScreen):
             ("Cost", f"${s.cost:.2f}"),
             ("", ""),
             ("event", size_markup(s.event_bytes)),
-            ("message", size_markup(s.message_bytes)),
-            ("part", size_markup(s.part_bytes)),
+            ("message (v1)", size_markup(s.message_bytes)),
+            ("part (v1)", size_markup(s.part_bytes)),
+            ("todo (v1)", size_markup(s.todo_bytes)),
             ("session_message", size_markup(s.session_message_bytes)),
-            ("todo", size_markup(s.todo_bytes)),
+            ("session_part", size_markup(s.session_part_bytes)),
+            ("session_inbox", size_markup(s.session_inbox_bytes)),
+            ("instructions", size_markup(s.instruction_bytes)),
             ("", ""),
-            ("TOTAL (delete removes)", f"[bold]{size_markup(s.total_bytes)}[/]"),
+            ("payload total", f"[bold]{size_markup(s.total_bytes)}[/]"),
+            ("delete reclaims", size_markup(s.delete_reclaim_bytes)),
+            ("left by delete (legacy)", size_markup(s.legacy_remaining_bytes)),
         ]
         width = max(len(label) for label, _ in rows)
         return "\n".join(f"{label.ljust(width)}  {value}" for label, value in rows)
@@ -186,6 +191,8 @@ class DetailScreen(OcduScreen):
     # -- actions -------------------------------------------------------------
     def action_delete_session(self) -> None:
         """Prompt for and delete this session."""
+        if not self.allow_destructive():
+            return
         s = self.session
         self.app.push_screen(
             ChoiceScreen(
@@ -213,7 +220,7 @@ class DetailScreen(OcduScreen):
         if not result.ok:
             self.app.notify(f"Delete failed: {escape(result.stderr.strip())}", severity="error", timeout=10)
             return
-        self.app.notify(f"Deleted: {escape(self.session.title)}", timeout=8)
+        self.notify_deleted(self.session.session_id, self.session.title)
         self.app.pop_screen()
         target = self.app.screen
         reload = getattr(target, "reload", None)
@@ -264,6 +271,8 @@ class DetailScreen(OcduScreen):
     # -- move / rename -------------------------------------------------------
     def action_move_session(self) -> None:
         """Prompt for a target directory to move this session to."""
+        if not self.allow_destructive():
+            return
         self.app.push_screen(
             TextPromptScreen(
                 "Move this session (and its children) to directory:",
@@ -304,9 +313,14 @@ class DetailScreen(OcduScreen):
 
     def _after_move(self, result: MoveResult) -> None:
         """Report the move result and return to the previous screen."""
-        self.app.notify(
-            f"Moved {result.moved_sessions} session(s) to {escape(str(result.to_directory))}", timeout=10
-        )
+        if result.deferred:
+            message = (
+                f"Move queued for {escape(str(result.to_directory))}; "
+                "OpenCode applies it the next time the session runs."
+            )
+        else:
+            message = f"Moved {result.moved_sessions} session(s) to {escape(str(result.to_directory))}"
+        self.app.notify(message, timeout=10)
         self.app.pop_screen()
         target = self.app.screen
         reload = getattr(target, "reload", None)
@@ -315,6 +329,8 @@ class DetailScreen(OcduScreen):
 
     def action_rename_session(self) -> None:
         """Prompt for and apply a new session title."""
+        if not self.allow_destructive():
+            return
         self.app.push_screen(
             TextPromptScreen("New title:", title="Rename session", initial=self.session.title),
             self._on_rename,

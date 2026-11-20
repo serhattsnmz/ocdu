@@ -20,7 +20,7 @@ from .cleanup import (
     vacuum_dry_run,
 )
 from .config import config
-from .db import Database
+from .db import MODE_UNCERTAIN, MODE_V2, Database
 from .export import TranscriptOptions, export_json, export_markdown, safe_filename
 from .move import compute_path, descendants, move_session, resolve_target
 from .opencode import delete_session
@@ -30,23 +30,53 @@ from .session_ops import set_title
 from .stats import token_stats
 from .util import format_day, human_size, strip_control
 
-def _session_lookup(session_id: str) -> tuple[str, str, int] | None:
-    """Return ``(title, directory, size_bytes)`` for a session, or None.
+# Commands that mutate the database or delete files; disabled in ``uncertain``.
+# ``delete`` only acts with ``--yes``; ``checkpoint``, ``rename`` and the dry-run
+# commands below have no confirmation flag, so they count as destructive always.
+_ALWAYS_DESTRUCTIVE = ("delete", "rename", "checkpoint")
+_CONFIRMED_DESTRUCTIVE = ("prune", "vacuum", "clean-logs", "move")
 
-    ``size_bytes`` is the total a delete would remove, including every
-    descendant (subagent) session.
+def _is_destructive(command: str, args: argparse.Namespace) -> bool:
+    """Return whether the command would actually mutate data with these arguments."""
+    if command == "delete":
+        return bool(getattr(args, "yes", False))
+    if command in _ALWAYS_DESTRUCTIVE:
+        return True
+    return command in _CONFIRMED_DESTRUCTIVE and bool(getattr(args, "yes", False))
+
+def _session_lookup(session_id: str) -> tuple[str, str, int] | None:
+    """Return ``(title, directory, payload_bytes)`` for a session, or None.
+
+    ``payload_bytes`` is every payload byte attributed to the session, including
+    every descendant (subagent) session. In v2 it is larger than what a delete
+    reclaims, because the legacy v1 rows stay behind.
     """
     db = Database(config.db_path)
     with db.open() as connection:
-        row = connection.execute(
-            "SELECT title, directory FROM session WHERE id = ?", (session_id,)
-        ).fetchone()
+        row = db.session_row(connection, session_id)
         if row is None:
             return None
         sizes = db.size_by_session(connection)
-        ids = [session_id, *descendants(connection, session_id)]
+        ids = list(dict.fromkeys([session_id, *descendants(connection, session_id)]))
         total = sum(sum(sizes.get(sid, {}).values()) for sid in ids)
     return row["title"], row["directory"], total
+
+def _store_mode() -> str:
+    """Return the store layout of the configured database (empty when missing)."""
+    if not config.db_path.is_file():
+        return ""
+    db = Database(config.db_path)
+    with db.open() as connection:
+        return db.store_mode(connection)
+
+def _legacy_leftover(session_id: str) -> bool:
+    """Return whether legacy v1 rows remain for a session in a v2 store."""
+    db = Database(config.db_path)
+    with db.open() as connection:
+        if db.store_mode(connection) != MODE_V2 or "session" not in db.tables(connection):
+            return False
+        row = connection.execute("SELECT 1 FROM session WHERE id = ?", (session_id,)).fetchone()
+    return row is not None
 
 def _print_orphan_summary(report) -> None:
     """Print the orphan breakdown shared by the ``orphans`` and ``prune`` commands."""
@@ -57,6 +87,11 @@ def _print_orphan_summary(report) -> None:
     print(
         f"  orphan session_diff files: {len(report.orphan_session_diff_files)}  "
         f"({human_size(report.orphan_session_diff_bytes)})"
+    )
+    ghosts = report.ghosts
+    print(
+        f"  legacy v1 leftovers:     {ghosts.sessions} session(s), {ghosts.messages} message(s), "
+        f"{ghosts.parts} part(s), {ghosts.todos} todo(s) ({human_size(ghosts.bytes)})"
     )
 
 # -- inspection --------------------------------------------------------------
@@ -127,7 +162,14 @@ def _cmd_orphans(_args: argparse.Namespace) -> int:
     remaining = len(report.orphan_session_diff_files) - 20
     if remaining > 0:
         print(f"    ... and {remaining} more")
+    for session_id in report.ghosts.session_ids[:10]:
+        print(f"    legacy: {session_id}")
+    remaining = len(report.ghosts.session_ids) - 10
+    if remaining > 0:
+        print(f"    ... and {remaining} more legacy session(s)")
     print(f"  TOTAL orphan bytes: {human_size(report.total_bytes)}")
+    if report.ghosts.sessions:
+        print("  Legacy leftovers are opt-in: 'ocdu prune --legacy-ghosts --yes'.")
     return 0
 
 # -- destructive / maintenance ----------------------------------------------
@@ -141,7 +183,7 @@ def _cmd_delete(args: argparse.Namespace) -> int:
     print(f"Session: {title}")
     print(f"  id:        {args.session_id}")
     print(f"  directory: {directory}")
-    print(f"  size:      {human_size(size)} (everything a delete removes, children included)")
+    print(f"  size:      {human_size(size)} (payload, children included; legacy v1 rows may remain)")
 
     if not args.yes:
         print("\nDry-run. Re-run with --yes to delete via 'opencode session delete'.")
@@ -150,6 +192,11 @@ def _cmd_delete(args: argparse.Namespace) -> int:
     result = delete_session(config, args.session_id, directory)
     if result.ok:
         print("\nDeleted. Run 'ocdu vacuum' to reclaim disk space.")
+        if _legacy_leftover(args.session_id):
+            print(
+                "Note: OpenCode v2 left the legacy v1 rows behind. "
+                "Run 'ocdu prune --legacy-ghosts --yes' to reclaim them."
+            )
         return 0
     print(f"\nDelete failed (exit {result.returncode}):\n{result.stderr.strip()}", file=sys.stderr)
     return 1
@@ -162,21 +209,28 @@ def _cmd_prune(args: argparse.Namespace) -> int:
     print("Orphan prune")
     _print_orphan_summary(report)
     print(f"  total: {human_size(report.total_bytes)}")
-
+    if args.legacy_ghosts:
+        print(
+            f"\n  Opt-in: legacy v1 rows will be deleted "
+            f"({report.ghosts.sessions} session(s), {human_size(report.ghosts.bytes)})."
+        )
     if not args.yes:
         print("\nDry-run. Re-run with --yes to delete" + (" (with backup)" if args.backup else "") + ".")
         return 0
 
-    if args.backup:
+    needs_backup = args.backup or (args.legacy_ghosts and bool(report.ghosts.sessions))
+    if needs_backup:
         backup = create_backup(config, extra_files=report.orphan_session_diff_files)
         print(f"\nBackup: {backup.path} ({human_size(backup.total_bytes)})")
 
-    result = prune(config, backup=False)
+    result = prune(config, backup=False, do_legacy_ghosts=args.legacy_ghosts)
     print(
         f"\nPruned: {result.orphan_event_sequences} event aggregates "
         f"({human_size(result.orphan_event_bytes)}), "
         f"{result.session_diff_files} session_diff files "
-        f"({human_size(result.session_diff_bytes)})."
+        f"({human_size(result.session_diff_bytes)}), "
+        f"{result.legacy_ghosts.sessions} legacy session(s) "
+        f"({human_size(result.legacy_ghosts.bytes)})."
     )
     print(f"  freed (logical): {human_size(result.freed_bytes)}")
     print("  Run 'ocdu vacuum' to reclaim disk space.")
@@ -195,7 +249,12 @@ def _cmd_vacuum(args: argparse.Namespace) -> int:
 
     status = probe(config)
     if not status.safe_for_exclusive and not args.force:
-        print(f"\nRefusing: {status.describe()}. Close OpenCode or pass --force.", file=sys.stderr)
+        print(
+            f"\nRefusing: {status.describe()}.\n"
+            "Close OpenCode (v2 runs a background service: 'opencode service stop') "
+            "or pass --force.",
+            file=sys.stderr,
+        )
         return 1
 
     result = vacuum(config)
@@ -218,9 +277,20 @@ def _cmd_backup(_args: argparse.Namespace) -> int:
 
 def _cmd_check(_args: argparse.Namespace) -> int:
     """Run the database integrity check and environment probe."""
+    print(f"database: {config.db_path} ({config.db_path_source})")
+    print(f"store: {_store_mode() or 'missing'}")
     print(f"integrity_check: {integrity_check(config)}")
     status = probe(config)
     print(f"environment: {status.describe()}")
+    db = Database(config.db_path)
+    with db.open() as connection:
+        ghosts = db.legacy_ghost_report(connection)
+    print(
+        f"legacy v1 leftovers: {ghosts.sessions} session(s), {ghosts.messages} message(s), "
+        f"{ghosts.parts} part(s), {ghosts.todos} todo(s) ({human_size(ghosts.bytes)})"
+    )
+    if _store_mode() == MODE_UNCERTAIN:
+        print("warning: uncertain OpenCode database layout; destructive commands are disabled.")
     return 0
 
 def _cmd_move(args: argparse.Namespace) -> int:
@@ -255,7 +325,13 @@ def _cmd_move(args: argparse.Namespace) -> int:
         print(f"\nBackup: {backup.path} ({human_size(backup.total_bytes)})")
 
     result = move_session(config, args.session_id, target, force=args.force)
-    print(f"\nMoved {result.moved_sessions} session(s) to {result.to_directory}")
+    if result.deferred:
+        print(
+            f"\nMove queued for {result.to_directory}. "
+            "OpenCode applies it the next time the session runs."
+        )
+    else:
+        print(f"\nMoved {result.moved_sessions} session(s) to {result.to_directory}")
     return 0
 
 def _cmd_rename(args: argparse.Namespace) -> int:
@@ -389,6 +465,11 @@ def _add_maintenance_commands(sub: argparse._SubParsersAction) -> None:
     p_prune = sub.add_parser("prune", help="remove provably-orphaned data")
     p_prune.add_argument("-y", "--yes", action="store_true", help="actually delete (else dry-run)")
     p_prune.add_argument("-b", "--backup", action="store_true", help="create a backup before pruning")
+    p_prune.add_argument(
+        "--legacy-ghosts",
+        action="store_true",
+        help="also delete legacy v1 rows whose v2 session is gone (opt-in; always backs up first)",
+    )
 
     p_vacuum = sub.add_parser("vacuum", help="checkpoint + VACUUM the database")
     p_vacuum.add_argument("-y", "--yes", action="store_true", help="actually run (else dry-run)")
@@ -445,8 +526,22 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if command not in ("footprint", "build-dir") and not config.db_path.is_file():
-        print(f"database not found: {config.db_path}", file=sys.stderr)
+        print(f"database not found: {config.db_path} ({config.db_path_source})", file=sys.stderr)
         return 2
+    if _is_destructive(command, args) and _store_mode() == MODE_UNCERTAIN:
+        print(
+            "Refusing: uncertain OpenCode database layout (half-migrated or mismatched store). "
+            "ocdu cannot tell which sessions are live, so destructive commands are disabled. "
+            "Dry-run without --yes is still available.",
+            file=sys.stderr,
+        )
+        return 1
+    if command not in ("footprint", "build-dir", "check") and _store_mode() == MODE_UNCERTAIN:
+        print(
+            "warning: uncertain OpenCode database layout; showing read-only data and "
+            "disabling destructive actions.",
+            file=sys.stderr,
+        )
 
     started = time.perf_counter()
     handlers = {

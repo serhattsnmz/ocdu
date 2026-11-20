@@ -12,6 +12,7 @@ from rich.markup import escape
 from ...backup import create_backup
 from ...cleanup import checkpoint, clean_logs, prune, vacuum
 from ...config import config
+from ...db import MODE_UNCERTAIN, MODE_V2, Database
 from ...model import BackupResult, PruneResult, VacuumResult
 from ...safety import probe
 from ...util import human_size
@@ -88,6 +89,51 @@ class OcduScreen(Screen):
         with contextlib.suppress(Exception):
             self.query_one("#summary", Static).update("Refreshing…")
 
+    def allow_destructive(self) -> bool:
+        """Return whether destructive actions are safe for the detected layout.
+
+        A half-migrated (or mismatched) database cannot tell which sessions are
+        live, so every destructive action is refused there.
+        """
+        try:
+            db = Database(config.db_path)
+            with db.open() as connection:
+                mode = db.store_mode(connection)
+        except Exception:  # noqa: BLE001 - a broken probe must not enable writes
+            mode = MODE_UNCERTAIN
+        if mode != MODE_UNCERTAIN:
+            return True
+        self.app.notify(
+            "Uncertain OpenCode database layout: destructive actions are disabled. "
+            "Check the database layout first.",
+            severity="warning",
+            timeout=10,
+        )
+        return False
+
+    def legacy_leftover(self, session_id: str) -> bool:
+        """Return whether legacy v1 rows survive for a (deleted) v2 session."""
+        try:
+            db = Database(config.db_path)
+            with db.open() as connection:
+                if db.store_mode(connection) != MODE_V2 or "session" not in db.tables(connection):
+                    return False
+                row = connection.execute("SELECT 1 FROM session WHERE id = ?", (session_id,)).fetchone()
+        except Exception:  # noqa: BLE001 - a hint must never break the delete flow
+            return False
+        return row is not None
+
+    def notify_deleted(self, session_id: str, title: str) -> None:
+        """Report a successful delete, hinting at leftover legacy rows in v2."""
+        if not self.legacy_leftover(session_id):
+            self.app.notify(f"Deleted: {escape(title)}", timeout=8)
+            return
+        self.app.notify(
+            f"Deleted: {escape(title)}. OpenCode v2 left legacy v1 rows behind; "
+            "run 'ocdu prune --legacy-ghosts' to reclaim them.",
+            timeout=12,
+        )
+
     def run_blocking(
         self,
         work: Callable[[], T],
@@ -161,11 +207,14 @@ class OcduScreen(Screen):
 
     def action_do_prune(self) -> None:
         """Prompt for and prune orphaned data."""
+        if not self.allow_destructive():
+            return
         self.app.push_screen(
             ChoiceScreen(
                 "Remove provably-orphaned data and old log files?\n"
-                f"Orphan events + session_diff files with no owning session are removed, "
-                f"and logs older than {config.log_retention_days} days are deleted.",
+                f"v1 orphan events + session_diff files with no owning session are removed, "
+                f"and logs older than {config.log_retention_days} days are deleted. "
+                "Legacy v1 leftovers are not touched (CLI: ocdu prune --legacy-ghosts).",
                 [("Prune + backup", "prune_backup"), ("Prune", "prune"), ("Cancel", "no")],
                 title="Prune orphans",
             ),
@@ -203,9 +252,12 @@ class OcduScreen(Screen):
 
     def action_do_vacuum(self) -> None:
         """Prompt for and run a database VACUUM."""
+        if not self.allow_destructive():
+            return
         self.app.push_screen(
             ChoiceScreen(
-                "Run VACUUM to reclaim disk space? OpenCode should be closed.",
+                "Run VACUUM to reclaim disk space? OpenCode must be stopped first; "
+                "v2 runs a background service ('opencode service stop').",
                 [("Vacuum", "yes"), ("Cancel", "no")],
                 title="VACUUM database",
             ),

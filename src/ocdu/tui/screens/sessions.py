@@ -277,6 +277,8 @@ class SessionsScreen(OcduScreen):
     # -- delete --------------------------------------------------------------
     def action_delete_selected(self) -> None:
         """Delete the marked sessions, or the selected one."""
+        if not self.allow_destructive():
+            return
         base = 0
         if self._marked:
             marked = [s for s in self._all if s.session_id in self._marked]
@@ -381,12 +383,14 @@ class SessionsScreen(OcduScreen):
             self.app.notify(f"Delete failed: {escape(result.stderr.strip())}", severity="error", timeout=10)
             self._restore_row = None
             return
-        self.app.notify(f"Deleted: {escape(session.title)}", timeout=8)
+        self.notify_deleted(session.session_id, session.title)
         self.reload()
 
     # -- move ----------------------------------------------------------------
     def action_move_selected(self) -> None:
         """Prompt for a target directory to move the selected session to."""
+        if not self.allow_destructive():
+            return
         session = self._selected()
         if session is None:
             return
@@ -428,14 +432,21 @@ class SessionsScreen(OcduScreen):
 
     def _after_move(self, result: MoveResult) -> None:
         """Report the move result and reload the list."""
-        self.app.notify(
-            f"Moved {result.moved_sessions} session(s) to {escape(str(result.to_directory))}", timeout=10
-        )
+        if result.deferred:
+            message = (
+                f"Move queued for {escape(str(result.to_directory))}; "
+                "OpenCode applies it the next time the session runs."
+            )
+        else:
+            message = f"Moved {result.moved_sessions} session(s) to {escape(str(result.to_directory))}"
+        self.app.notify(message, timeout=10)
         self.reload()
 
     # -- rename --------------------------------------------------------------
     def action_rename_selected(self) -> None:
         """Prompt for and apply a new title to the selected session."""
+        if not self.allow_destructive():
+            return
         session = self._selected()
         if session is None:
             return

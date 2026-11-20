@@ -6,7 +6,20 @@ from pathlib import Path
 from types import SimpleNamespace
 import pytest
 import ocdu.opencode as opencode
-from ocdu.opencode import CliResult, _working_dir, delete_session, export_session_json, resolve_bin, run_cli
+from ocdu.opencode import (
+    CliResult,
+    _working_dir,
+    api_call,
+    api_error,
+    api_message,
+    api_not_found,
+    delete_session,
+    export_session_json,
+    move_session_api,
+    rename_session,
+    resolve_bin,
+    run_cli,
+)
 
 def _completed(returncode: int = 0, stdout: str = "", stderr: str = ""):
     return SimpleNamespace(returncode=returncode, stdout=stdout, stderr=stderr)
@@ -108,7 +121,7 @@ class TestSessionCommands:
 
         monkeypatch.setattr(opencode, "run_cli", fake_run_cli)
         export_session_json(config_factory(OPENCODE_CLI_TIMEOUT="10"), "s1", str(tmp_path))
-        assert captured["args"] == ["export", "s1"]
+        assert captured["args"] == ["session", "export", "s1"]
         assert captured["timeout"] == 300
 
     def test_export_keeps_larger_timeout(self, config_factory, tmp_path, monkeypatch):
@@ -151,3 +164,125 @@ def test_cli_result_ok(returncode, expected):
 
 def test_resolve_bin_returns_path_type(tmp_path):
     assert isinstance(str(Path(tmp_path)), str)
+
+class TestOpenCodeDbIsolation:
+
+    def test_custom_db_is_exported_to_the_subprocess(self, config_factory, monkeypatch):
+        captured = {}
+        monkeypatch.setattr(opencode.shutil, "which", lambda _name: None)
+
+        def fake_run(args, **kwargs):
+            captured["args"] = args
+            captured["env"] = kwargs.get("env")
+            return _completed(0, "", "")
+
+        monkeypatch.setattr(subprocess, "run", fake_run)
+        cfg = config_factory()
+        run_cli(cfg, ["session", "export", "s1"])
+        assert captured["env"]["OPENCODE_DB"] == str(cfg.data_dir / "opencode.db")
+        assert "--standalone" not in captured["args"]
+
+    def test_channel_db_forces_standalone(self, config_factory, monkeypatch):
+        captured = {}
+        monkeypatch.setattr(opencode.shutil, "which", lambda _name: None)
+
+        def fake_run(args, **kwargs):
+            captured["args"] = args
+            return _completed(0, "", "")
+
+        monkeypatch.setattr(subprocess, "run", fake_run)
+        cfg = config_factory()
+        cfg.data_dir.mkdir(parents=True, exist_ok=True)
+        (cfg.data_dir / "opencode-dev.db").write_bytes(b"")
+        run_cli(cfg, ["session", "export", "s1"])
+        assert captured["args"][1] == "--standalone"
+        assert captured["args"][2:] == ["session", "export", "s1"]
+
+    def test_memory_database_passes_nothing(self, config_factory, monkeypatch):
+        captured = {}
+        monkeypatch.setenv("OPENCODE_DB", ":memory:")
+        monkeypatch.setattr(opencode.shutil, "which", lambda _name: None)
+
+        def fake_run(args, **kwargs):
+            captured["args"] = args
+            captured["env"] = kwargs.get("env")
+            return _completed(0, "", "")
+
+        monkeypatch.setattr(subprocess, "run", fake_run)
+        run_cli(config_factory(), ["session", "export", "s1"])
+        assert captured["env"]["OPENCODE_DB"] == ":memory:"
+        assert "--standalone" not in captured["args"]
+
+class TestExportFallback:
+
+    def test_falls_back_to_the_v1_command(self, config_factory, monkeypatch):
+        calls = []
+
+        def fake_run_cli(_config, args, *, cwd=None, timeout=None):
+            calls.append(args)
+            if args[0] == "session":
+                return CliResult(args, 1, "", "unknown command")
+            return CliResult(args, 0, "{}", "")
+
+        monkeypatch.setattr(opencode, "run_cli", fake_run_cli)
+        result = export_session_json(config_factory(), "s1")
+        assert result.ok is True
+        assert result.stdout == "{}"
+        assert calls == [["session", "export", "s1"], ["export", "s1"]]
+
+    def test_v2_error_is_returned_when_both_fail(self, config_factory, monkeypatch):
+        def fake_run_cli(_config, args, *, cwd=None, timeout=None):
+            stderr = "v2 error" if args[0] == "session" else "v1 error"
+            return CliResult(args, 1, "", stderr)
+
+        monkeypatch.setattr(opencode, "run_cli", fake_run_cli)
+        assert export_session_json(config_factory(), "s1").stderr == "v2 error"
+
+class TestApiHelpers:
+
+    def test_api_call_builds_operation_params_and_body(self, config_factory, monkeypatch):
+        captured = {}
+
+        def fake_run_cli(_config, args, *, cwd=None, timeout=None):
+            captured["args"] = args
+            return CliResult(args, 0, "{}", "")
+
+        monkeypatch.setattr(opencode, "run_cli", fake_run_cli)
+        api_call(config_factory(), "session.update", params={"sessionID": "s1"}, body={"title": "new"})
+        assert captured["args"] == ["api", "session.update", "--param", "sessionID=s1", "--data", '{"title": "new"}']
+
+    def test_api_error_and_not_found(self):
+        result = CliResult([], 1, '{"_tag": "SessionNotFoundError", "message": "nope"}', "HTTP 404")
+        assert api_error(result)["_tag"] == "SessionNotFoundError"
+        assert api_not_found(result) is True
+        assert api_message(result) == "nope"
+
+    def test_api_error_ignores_plain_text(self):
+        assert api_error(CliResult([], 1, "boom", "")) is None
+        assert api_not_found(CliResult([], 1, "boom", "")) is False
+        assert api_message(CliResult([], 1, "boom", "stderr text")) == "stderr text"
+
+    def test_rename_session_arguments(self, config_factory, monkeypatch):
+        captured = {}
+
+        def fake_run_cli(_config, args, *, cwd=None, timeout=None):
+            captured["args"] = args
+            return CliResult(args, 0, "{}", "")
+
+        monkeypatch.setattr(opencode, "run_cli", fake_run_cli)
+        rename_session(config_factory(), "s1", "New title")
+        assert captured["args"][:4] == ["api", "session.update", "--param", "sessionID=s1"]
+        assert captured["args"][-1] == '{"title": "New title"}'
+
+    def test_move_session_api_arguments(self, config_factory, tmp_path, monkeypatch):
+        captured = {}
+
+        def fake_run_cli(_config, args, *, cwd=None, timeout=None):
+            captured["args"] = args
+            return CliResult(args, 0, "{}", "")
+
+        monkeypatch.setattr(opencode, "run_cli", fake_run_cli)
+        target = tmp_path / "target"
+        move_session_api(config_factory(), "s1", target)
+        assert captured["args"][:4] == ["api", "session.move", "--param", "sessionID=s1"]
+        assert target.as_posix() in captured["args"][-1]

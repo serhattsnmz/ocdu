@@ -20,7 +20,8 @@ from ocdu.move import (
     resolve_target,
     TargetProject,
 )
-from tests.factories import ProjectFactory, SessionFactory
+from ocdu.opencode import CliResult
+from tests.factories import ProjectFactory, SessionFactory, SessionV2Factory
 
 class TestRunGit:
 
@@ -287,3 +288,83 @@ class TestMoveSession:
             ).fetchone()[0] == "newproj"
         finally:
             connection.close()
+
+class TestMoveSessionV2:
+
+    def _rows(self) -> dict:
+        return {
+            "project": [ProjectFactory(id="prj0")],
+            "session": [SessionFactory(id="s1", project_id="prj0", directory="/old")],
+            "session_v2": [SessionV2Factory(id="s1", project_id="prj0", directory="/old")],
+        }
+
+    def _config(self, config_factory, db_path):
+        return config_factory(OPENCODE_DATA_DIR=str(db_path.parent), OPENCODE_DB_FILE=db_path.name)
+
+    def _target(self, tmp_path) -> TargetProject:
+        return TargetProject(directory=tmp_path, project_id="prj0", worktree=str(tmp_path), is_git=False)
+
+    def test_delegates_to_the_api(self, make_db, config_factory, tmp_path, monkeypatch):
+        calls = []
+
+        def fake_move(config, session_id, target, directory=None):
+            calls.append((session_id, target))
+            return CliResult([], 0, "{}", "")
+
+        monkeypatch.setattr(move_module, "resolve_target", lambda _target: self._target(tmp_path))
+        monkeypatch.setattr(move_module, "move_session_api", fake_move)
+        db_path = make_db(self._rows(), schema="v2")
+        result = move_session(self._config(config_factory, db_path), "s1", tmp_path)
+        assert result.moved_sessions == 1
+        assert result.from_directory == "/old"
+        assert result.deferred is True
+        assert calls == [("s1", tmp_path)]
+        connection = sqlite3.connect(db_path)
+        try:
+            assert connection.execute("SELECT directory FROM session WHERE id = 's1'").fetchone()[0] == "/old"
+        finally:
+            connection.close()
+
+    def test_not_found_raises_value_error(self, make_db, config_factory, tmp_path, monkeypatch):
+        monkeypatch.setattr(move_module, "resolve_target", lambda _target: self._target(tmp_path))
+        monkeypatch.setattr(
+            move_module,
+            "move_session_api",
+            lambda *_args, **_kwargs: CliResult([], 1, '{"_tag": "SessionNotFoundError"}', ""),
+        )
+        db_path = make_db(self._rows(), schema="v2")
+        with pytest.raises(ValueError, match="session not found"):
+            move_session(self._config(config_factory, db_path), "ghost", tmp_path)
+
+    def test_api_error_raises_runtime_error(self, make_db, config_factory, tmp_path, monkeypatch):
+        monkeypatch.setattr(move_module, "resolve_target", lambda _target: self._target(tmp_path))
+        monkeypatch.setattr(
+            move_module,
+            "move_session_api",
+            lambda *_args, **_kwargs: CliResult([], 1, '{"_tag": "SessionBusyError", "message": "busy"}', ""),
+        )
+        db_path = make_db(self._rows(), schema="v2")
+        with pytest.raises(RuntimeError, match="busy"):
+            move_session(self._config(config_factory, db_path), "s1", tmp_path)
+
+    def test_uncertain_layout_is_rejected(self, make_db, config_factory, tmp_path):
+        rows = {"project": [ProjectFactory(id="prj0")], "session": [SessionFactory(id="s1", directory="/old")]}
+        db_path = make_db(rows, schema="v2")
+        with pytest.raises(RuntimeError, match="uncertain"):
+            move_session(self._config(config_factory, db_path), "s1", tmp_path)
+
+    def test_descendants_span_both_tables(self, make_db):
+        rows = {
+            "project": [ProjectFactory(id="prj0")],
+            "session": [
+                SessionFactory(id="s1", project_id="prj0"),
+                SessionFactory(id="s2", project_id="prj0", parent_id="s1"),
+            ],
+            "session_v2": [
+                SessionV2Factory(id="s1", project_id="prj0"),
+                SessionV2Factory(id="s3", project_id="prj0", parent_id="s1"),
+            ],
+        }
+        db = Database(make_db(rows, schema="v2"))
+        with db.open() as connection:
+            assert set(descendants(connection, "s1")) == {"s2", "s3"}

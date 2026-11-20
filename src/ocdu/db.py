@@ -1,5 +1,11 @@
 """Read-only SQLite access to the OpenCode database.
 
+OpenCode v1 stores sessions in ``session`` and message payloads in ``message`` /
+``part``. OpenCode v2 keeps sessions in ``session_v2`` and stores the whole
+conversation in ``session_message`` (plus ``session_part`` / ``session_inbox`` /
+``instruction_*``). Both layouts are read through this module so callers do not
+have to care which one is installed.
+
 All analytical queries run against a read-only connection so ocdu never
 modifies the live database during inspection. Write operations (prune, VACUUM)
 live in dedicated modules and open their own connection.
@@ -10,9 +16,39 @@ import sqlite3
 from contextlib import contextmanager
 from collections.abc import Iterator
 from pathlib import Path
+from .model import LegacyGhostReport
 
-# Tables that hold session-scoped payloads, used for size accounting.
-_SESSION_PAYLOAD_TABLES = ("message", "part", "session_message", "todo")
+# Store layouts reported by :meth:`Database.store_mode`.
+MODE_V1 = "v1"
+MODE_V2 = "v2"
+MODE_UNCERTAIN = "uncertain"
+
+# Tables that hold session-scoped payloads and their payload columns.
+_PAYLOAD_COLUMNS: dict[str, tuple[str, ...]] = {
+    "message": ("data",),
+    "part": ("data",),
+    "session_message": ("data",),
+    "session_part": ("data",),
+    "session_inbox": ("payload",),
+    "instruction_entry": ("value",),
+    "instruction_state": ("initial_values", "current_values"),
+    "todo": ("content",),
+}
+
+# Tables that ``opencode session delete`` removes in v2 (cascades included).
+V2_OWNED_TABLES = (
+    "session_message",
+    "session_part",
+    "session_inbox",
+    "instruction_entry",
+    "instruction_state",
+)
+
+# Session columns shared by the v1 and v2 tables, used by every reader.
+_SESSION_COLUMNS = (
+    "id, parent_id, COALESCE(title, '') AS title, directory, time_updated, time_created, "
+    "cost, tokens_input, tokens_output"
+)
 
 # Cache of computed session sizes keyed by the database file state, so repeated
 # screen loads do not rescan every blob. Invalidated when the db/WAL changes.
@@ -91,14 +127,70 @@ class Database:
         row = connection.execute("PRAGMA integrity_check").fetchone()
         return row[0] if row else "unknown"
 
+    # -- layout detection ----------------------------------------------------
+    def tables(self, connection: sqlite3.Connection) -> set[str]:
+        """Return the names of every table in the database."""
+        query = "SELECT name FROM sqlite_master WHERE type='table'"
+        return {row[0] for row in connection.execute(query)}
+
+    @staticmethod
+    def _count(connection: sqlite3.Connection, table: str) -> int:
+        """Return the row count of ``table``."""
+        row = connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()
+        return int(row[0] or 0) if row else 0
+
+    @staticmethod
+    def _migration_completed(connection: sqlite3.Connection, tables: set[str]) -> bool:
+        """Return whether the v1 -> v2 migration marker is present and completed."""
+        if "kv" not in tables:
+            return False
+        row = connection.execute(
+            "SELECT value FROM kv WHERE key = 'migration.v1-v2' AND value LIKE '%completed%'"
+        ).fetchone()
+        return row is not None
+
+    def store_mode(self, connection: sqlite3.Connection) -> str:
+        """Return the store layout: ``v1``, ``v2`` or ``uncertain``.
+
+        ``uncertain`` covers half-migrated databases: v2 tables exist but the
+        migration marker is missing, or ``session_v2`` is empty while the legacy
+        ``session`` table still holds sessions. Destructive operations must be
+        disabled in that state.
+        """
+        tables = self.tables(connection)
+        if "session_v2" not in tables:
+            return MODE_V1
+        v2_count = self._count(connection, "session_v2")
+        v1_count = self._count(connection, "session") if "session" in tables else 0
+        if v2_count == 0:
+            return MODE_V2 if v1_count == 0 else MODE_UNCERTAIN
+        if not self._migration_completed(connection, tables):
+            return MODE_UNCERTAIN
+        return MODE_V2
+
+    def _display_table(self, connection: sqlite3.Connection, mode: str) -> str:
+        """Return the table that holds the sessions shown to the user."""
+        if mode == MODE_V1:
+            return "session"
+        if mode == MODE_V2:
+            return "session_v2"
+        return "session_v2" if self._count(connection, "session_v2") else "session"
+
+    def effective_mode(self, connection: sqlite3.Connection) -> str:
+        """Return the layout actually used for reading (``v1`` or ``v2``)."""
+        mode = self.store_mode(connection)
+        if mode != MODE_UNCERTAIN:
+            return mode
+        return MODE_V2 if self._count(connection, "session_v2") else MODE_V1
+
     # -- sizes ---------------------------------------------------------------
     def size_by_session(
         self, connection: sqlite3.Connection
     ) -> dict[str, dict[str, int]]:
         """Return ``{session_id: {table_name: payload_bytes}}``.
 
-        ``event`` is keyed by ``aggregate_id`` (which equals the session id).
-        Results are cached until the database file state changes.
+        ``event`` is keyed by ``aggregate_id`` (which equals the session id in
+        v1). Results are cached until the database file state changes.
         """
         key = _database_state(self.db_path)
         cached = _SIZE_CACHE.get(key)
@@ -114,24 +206,27 @@ class Database:
     ) -> dict[str, dict[str, int]]:
         """Compute per-session payload sizes by table."""
         sizes: dict[str, dict[str, int]] = {}
+        tables = self.tables(connection)
 
         def bump(session_id: str, key: str, value: int) -> None:
             """Record a payload size for one session and table."""
             sizes.setdefault(session_id, {})[key] = value
 
-        query = (
-            "SELECT aggregate_id, SUM(length(cast(data AS blob))) "
-            "FROM event GROUP BY aggregate_id"
-        )
-        for session_id, total in connection.execute(query):
-            bump(session_id, "event", int(total or 0))
-
-        for table in _SESSION_PAYLOAD_TABLES:
-            column = "content" if table == "todo" else "data"
+        if "event" in tables:
             query = (
-                f"SELECT session_id, SUM(length(cast({column} AS blob))) "
-                f"FROM {table} GROUP BY session_id"
+                "SELECT aggregate_id, SUM(length(cast(data AS blob))) "
+                "FROM event GROUP BY aggregate_id"
             )
+            for session_id, total in connection.execute(query):
+                bump(session_id, "event", int(total or 0))
+
+        for table, columns in _PAYLOAD_COLUMNS.items():
+            if table not in tables:
+                continue
+            expression = " + ".join(
+                f"length(cast(COALESCE({column}, '') AS blob))" for column in columns
+            )
+            query = f"SELECT session_id, SUM({expression}) FROM {table} GROUP BY session_id"
             for session_id, total in connection.execute(query):
                 bump(session_id, table, int(total or 0))
 
@@ -143,8 +238,7 @@ class Database:
         """Return ``{directory: total_bytes}`` across all session payloads."""
         per_session = self.size_by_session(connection)
         directory_by_session = {
-            row["id"]: row["directory"]
-            for row in connection.execute("SELECT id, directory FROM session")
+            row["id"]: row["directory"] for row in self.session_rows(connection)
         }
         totals: dict[str, int] = {}
         for session_id, parts in per_session.items():
@@ -156,38 +250,110 @@ class Database:
 
     # -- orphans -------------------------------------------------------------
     def orphan_event_bytes(self, connection: sqlite3.Connection) -> tuple[int, int]:
-        """Return ``(aggregate_count, event_bytes)`` for sessions that no longer exist."""
+        """Return ``(aggregate_count, event_bytes)`` for orphaned event aggregates.
+
+        v2 manages its own event sequence rows (and leaves the ``event`` table
+        empty), so there is nothing safe for ocdu to clean there.
+        """
+        tables = self.tables(connection)
+        mode = self.store_mode(connection)
+        if mode == MODE_V2 or "event_sequence" not in tables:
+            return 0, 0
+        known_clauses = [
+            f"es.aggregate_id NOT IN (SELECT id FROM {table})"
+            for table in ("session", "session_v2")
+            if table in tables
+        ]
+        where = " AND ".join(known_clauses)
         query = (
             "SELECT COUNT(DISTINCT es.aggregate_id), "
             "COALESCE(SUM(length(cast(e.data AS blob))), 0) "
             "FROM event_sequence es "
             "LEFT JOIN event e ON e.aggregate_id = es.aggregate_id "
-            "WHERE es.aggregate_id NOT IN (SELECT id FROM session)"
+            f"WHERE {where}"
         )
         row = connection.execute(query).fetchone()
         if not row:
             return 0, 0
         return int(row[0] or 0), int(row[1] or 0)
 
+    def legacy_ghost_report(self, connection: sqlite3.Connection) -> LegacyGhostReport:
+        """Return legacy v1 rows whose session no longer exists in v2.
+
+        ``opencode session delete`` removes ``session_v2`` rows (and their v2
+        cascades) but leaves the legacy ``session`` / ``message`` / ``part`` /
+        ``todo`` rows behind. In v2 mode those rows are unreachable for
+        OpenCode, which makes them safe for ocdu's opt-in prune.
+        """
+        report = LegacyGhostReport()
+        tables = self.tables(connection)
+        if self.store_mode(connection) != MODE_V2 or "session" not in tables or "session_v2" not in tables:
+            return report
+        query = "SELECT id FROM session WHERE id NOT IN (SELECT id FROM session_v2) ORDER BY id"
+        report.session_ids = [row[0] for row in connection.execute(query)]
+        report.sessions = len(report.session_ids)
+        if not report.sessions:
+            return report
+        for table, column in (("message", "data"), ("part", "data"), ("todo", "content")):
+            if table not in tables:
+                continue
+            query = (
+                f"SELECT COUNT(*), COALESCE(SUM(length(cast({column} AS blob))), 0) "
+                f"FROM {table} WHERE session_id NOT IN (SELECT id FROM session_v2)"
+            )
+            row = connection.execute(query).fetchone()
+            if table == "message":
+                report.messages = int(row[0] or 0)
+            elif table == "part":
+                report.parts = int(row[0] or 0)
+            else:
+                report.todos = int(row[0] or 0)
+            report.bytes += int(row[1] or 0)
+        return report
+
     def session_ids(self, connection: sqlite3.Connection) -> set[str]:
-        """Return the ids of all sessions."""
-        return {row[0] for row in connection.execute("SELECT id FROM session")}
+        """Return every known session id across the v1 and v2 tables."""
+        ids: set[str] = set()
+        tables = self.tables(connection)
+        for table in ("session", "session_v2"):
+            if table in tables:
+                ids.update(row[0] for row in connection.execute(f"SELECT id FROM {table}"))
+        return ids
 
     # -- session metadata ----------------------------------------------------
     def session_rows(self, connection: sqlite3.Connection) -> list[dict]:
-        """Return all sessions as dicts with their aggregate metadata."""
-        query = (
-            "SELECT id, parent_id, title, directory, time_updated, time_created, "
-            "cost, tokens_input, tokens_output FROM session"
-        )
+        """Return the sessions shown to the user with their aggregate metadata."""
+        mode = self.store_mode(connection)
+        table = self._display_table(connection, mode)
+        query = f"SELECT {_SESSION_COLUMNS} FROM {table}"
         return [dict(row) for row in connection.execute(query)]
 
+    def session_row(
+        self, connection: sqlite3.Connection, session_id: str
+    ) -> dict | None:
+        """Return one session row by id, or ``None`` when it is not visible."""
+        mode = self.store_mode(connection)
+        table = self._display_table(connection, mode)
+        query = f"SELECT {_SESSION_COLUMNS} FROM {table} WHERE id = ?"
+        row = connection.execute(query, (session_id,)).fetchone()
+        return dict(row) if row else None
+
     def message_counts(self, connection: sqlite3.Connection) -> dict[str, int]:
-        """Return the number of messages per session."""
-        query = "SELECT session_id, COUNT(*) FROM message GROUP BY session_id"
+        """Return the number of messages per session for the active layout."""
+        mode = self.store_mode(connection)
+        table = self._display_table(connection, mode)
+        if table == "session_v2":
+            query = (
+                "SELECT session_id, COUNT(*) FROM session_message "
+                "WHERE type IN ('user', 'assistant') GROUP BY session_id"
+            )
+        else:
+            query = "SELECT session_id, COUNT(*) FROM message GROUP BY session_id"
         return {row[0]: int(row[1]) for row in connection.execute(query)}
 
     def root_session_ids(self, connection: sqlite3.Connection, directory: str) -> list[str]:
         """Return the root session ids that belong to one working directory."""
-        query = "SELECT id FROM session WHERE parent_id IS NULL AND directory = ?"
+        mode = self.store_mode(connection)
+        table = self._display_table(connection, mode)
+        query = f"SELECT id FROM {table} WHERE parent_id IS NULL AND directory = ?"
         return [row[0] for row in connection.execute(query, (directory,))]

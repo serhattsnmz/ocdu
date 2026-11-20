@@ -7,9 +7,18 @@ from pathlib import Path
 from .analyze import orphan_report
 from .backup import create_backup
 from .config import Config
-from .db import Database
-from .model import PruneResult, VacuumResult
+from .db import MODE_V1, MODE_V2, Database
+from .model import LegacyGhostReport, PruneResult, VacuumResult
 from .util import SECONDS_PER_DAY, file_size
+
+def _chunks(values: list[str], size: int = 900) -> list[list[str]]:
+    """Split ``values`` into chunks that fit SQLite's parameter limit."""
+    return [values[index : index + size] for index in range(0, len(values), size)]
+
+def _table_names(connection: sqlite3.Connection) -> set[str]:
+    """Return the table names of an open database connection."""
+    query = "SELECT name FROM sqlite_master WHERE type='table'"
+    return {row[0] for row in connection.execute(query)}
 
 def _db_total(config: Config) -> int:
     """Total size of the database file plus its WAL/SHM companions."""
@@ -31,32 +40,88 @@ def _connect_rw(config: Config) -> sqlite3.Connection:
 def delete_orphan_events(config: Config) -> tuple[int, int]:
     """Delete event rows for sessions that no longer exist.
 
-    Returns ``(aggregate_count, freed_bytes)``. Deleting the ``event_sequence``
-    row cascades to ``event`` via the foreign key.
+    Returns ``(aggregate_count, freed_bytes)``. Only v1 stores are cleaned:
+    OpenCode v2 manages its own event sequence rows and never writes ``event``
+    payloads, so touching them there is pure risk with no space to reclaim.
     """
-    connection = _connect_rw(config)
-    try:
-        cursor = connection.execute(
+    db = Database(config.db_path)
+    with db.open() as connection:
+        if db.store_mode(connection) != MODE_V1:
+            return 0, 0
+        tables = _table_names(connection)
+        if "event_sequence" not in tables:
+            return 0, 0
+        clauses = [
+            f"es.aggregate_id NOT IN (SELECT id FROM {table})"
+            for table in ("session", "session_v2")
+            if table in tables
+        ]
+        where = " AND ".join(clauses)
+        query = (
             "SELECT COUNT(DISTINCT es.aggregate_id), "
             "COALESCE(SUM(length(cast(e.data AS blob))), 0) "
             "FROM event_sequence es "
             "LEFT JOIN event e ON e.aggregate_id = es.aggregate_id "
-            "WHERE es.aggregate_id NOT IN (SELECT id FROM session)"
+            f"WHERE {where}"
         )
-        row = cursor.fetchone()
-        count = int(row[0] or 0)
-        freed = int(row[1] or 0)
-        if count:
-            connection.execute(
-                "DELETE FROM event WHERE aggregate_id NOT IN (SELECT id FROM session)"
-            )
-            connection.execute(
-                "DELETE FROM event_sequence WHERE aggregate_id NOT IN (SELECT id FROM session)"
-            )
-            connection.commit()
+        row = connection.execute(query).fetchone()
+        count = int(row[0] or 0) if row else 0
+        freed = int(row[1] or 0) if row else 0
+        ids = [row[0] for row in connection.execute(f"SELECT es.aggregate_id FROM event_sequence es WHERE {where}")]
+    if not ids:
         return count, freed
+    connection = _connect_rw(config)
+    try:
+        for chunk in _chunks(ids):
+            placeholders = ", ".join("?" for _ in chunk)
+            connection.execute(f"DELETE FROM event WHERE aggregate_id IN ({placeholders})", chunk)
+            connection.execute(f"DELETE FROM event_sequence WHERE aggregate_id IN ({placeholders})", chunk)
+        connection.commit()
     finally:
         connection.close()
+    return count, freed
+
+def delete_legacy_ghosts(config: Config) -> LegacyGhostReport:
+    """Delete legacy v1 rows whose session no longer exists in v2.
+
+    ``opencode session delete`` removes the v2 projection but leaves the v1
+    ``session`` / ``message`` / ``part`` / ``todo`` rows behind. In v2 mode those
+    rows are unreachable for OpenCode, so this opt-in prune reclaims them. The
+    caller is responsible for taking a backup first; the CLI always does. The
+    delete is refused when ``session_v2`` is empty, which would otherwise wipe
+    every legacy session.
+    """
+    db = Database(config.db_path)
+    with db.open() as connection:
+        if db.store_mode(connection) != MODE_V2:
+            return LegacyGhostReport()
+        report = db.legacy_ghost_report(connection)
+    if not report.sessions:
+        return report
+    connection = _connect_rw(config)
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        row = connection.execute("SELECT COUNT(*) FROM session_v2").fetchone()
+        if not row or not int(row[0]):
+            connection.rollback()
+            raise RuntimeError("session_v2 is empty; refusing to delete legacy rows")
+        # Re-read the ghost set inside the write transaction so a concurrent
+        # migration cannot turn a live session into a deletion target.
+        row = connection.execute("SELECT COUNT(*) FROM session WHERE id NOT IN (SELECT id FROM session_v2)").fetchone()
+        if not row or not int(row[0]):
+            connection.rollback()
+            return report
+        connection.execute("DELETE FROM session WHERE id NOT IN (SELECT id FROM session_v2)")
+        connection.execute("DELETE FROM message WHERE session_id NOT IN (SELECT id FROM session_v2)")
+        connection.execute("DELETE FROM part WHERE session_id NOT IN (SELECT id FROM session_v2)")
+        connection.execute("DELETE FROM todo WHERE session_id NOT IN (SELECT id FROM session_v2)")
+        connection.commit()
+    except BaseException:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
+    return report
 
 def delete_orphan_session_diff(files: list[Path]) -> tuple[int, int]:
     """Delete orphaned ``session_diff`` files. Returns ``(count, freed_bytes)``."""
@@ -77,9 +142,14 @@ def prune(
     *,
     do_events: bool = True,
     do_session_diff: bool = True,
+    do_legacy_ghosts: bool = False,
     backup: bool = False,
 ) -> PruneResult:
-    """Remove provably-orphaned data, optionally backing up first."""
+    """Remove provably-orphaned data, optionally backing up first.
+
+    Legacy v1 leftovers are only removed when ``do_legacy_ghosts`` is set, so a
+    default prune never touches rows a v1 binary could still read.
+    """
     db = Database(config.db_path)
     with db.open() as connection:
         report = orphan_report(db, connection, config)
@@ -94,6 +164,8 @@ def prune(
         result.session_diff_files, result.session_diff_bytes = delete_orphan_session_diff(
             report.orphan_session_diff_files
         )
+    if do_legacy_ghosts:
+        result.legacy_ghosts = delete_legacy_ghosts(config)
     return result
 
 def vacuum(config: Config) -> VacuumResult:

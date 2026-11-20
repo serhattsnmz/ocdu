@@ -41,6 +41,10 @@ _DEFAULTS = {
 
 _REFERENCE_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
+# OpenCode itself honours this variable (absolute path, or relative to the data
+# directory). It wins over the configured file name.
+_DB_ENV = "OPENCODE_DB"
+
 def _read_raw_config(path: Path) -> dict:
     """Read the JSON config file, preserving value types."""
     if not path.is_file():
@@ -117,10 +121,39 @@ class Config:
         """Return the resolved config directory."""
         return Path(_norm_path(self.get("OPENCODE_CONFIG_DIR")))
 
+    def db_candidates(self) -> list[Path]:
+        """Return every ``opencode*.db`` file found in the data directory."""
+        if not self.data_dir.is_dir():
+            return []
+        return sorted(path for path in self.data_dir.glob("opencode*.db") if path.is_file())
+
+    def _db_resolution(self) -> tuple[Path, str]:
+        """Return the database path and a human readable description of its source."""
+        env_value = os.environ.get(_DB_ENV, "").strip()
+        if env_value:
+            if env_value == ":memory:":
+                return Path(":memory:"), f"{_DB_ENV}=:memory:"
+            candidate = Path(_norm_path(env_value))
+            if not candidate.is_absolute():
+                candidate = self.data_dir / candidate
+            return candidate, f"{_DB_ENV} environment variable"
+        configured = self.data_dir / self.get("OPENCODE_DB_FILE", "opencode.db")
+        if configured.is_file():
+            return configured, "OPENCODE_DB_FILE"
+        candidates = self.db_candidates()
+        if len(candidates) == 1:
+            return candidates[0], "auto-detected channel database"
+        return configured, "OPENCODE_DB_FILE (missing)"
+
     @property
     def db_path(self) -> Path:
         """Return the resolved database file path."""
-        return self.data_dir / self.get("OPENCODE_DB_FILE", "opencode.db")
+        return self._db_resolution()[0]
+
+    @property
+    def db_path_source(self) -> str:
+        """Return a short description of how the database path was resolved."""
+        return self._db_resolution()[1]
 
     @property
     def backup_dir(self) -> Path:

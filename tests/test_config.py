@@ -169,6 +169,41 @@ class TestSaveOverrides:
         save_ui_overrides({"THEME": "x"}, target)
         assert json.loads(target.read_text(encoding="utf-8")) == {"THEME": "x"}
 
+class TestDatabaseResolution:
+
+    def test_env_absolute_path_wins(self, config_factory, tmp_path, monkeypatch):
+        target = tmp_path / "custom.db"
+        monkeypatch.setenv("OPENCODE_DB", str(target))
+        cfg = config_factory()
+        assert cfg.db_path == target
+        assert "OPENCODE_DB" in cfg.db_path_source
+
+    def test_env_relative_path_uses_the_data_dir(self, config_factory, monkeypatch):
+        cfg = config_factory()
+        monkeypatch.setenv("OPENCODE_DB", "dev.db")
+        assert cfg.db_path == cfg.data_dir / "dev.db"
+
+    def test_memory_database_is_not_inspectable(self, config_factory, monkeypatch):
+        monkeypatch.setenv("OPENCODE_DB", ":memory:")
+        cfg = config_factory()
+        assert cfg.db_path == Path(":memory:")
+        assert "memory" in cfg.db_path_source
+
+    def test_single_channel_database_is_detected(self, config_factory):
+        cfg = config_factory()
+        cfg.data_dir.mkdir(parents=True)
+        (cfg.data_dir / "opencode-dev.db").write_bytes(b"")
+        assert cfg.db_path.name == "opencode-dev.db"
+        assert "auto-detected" in cfg.db_path_source
+
+    def test_multiple_channel_databases_keep_the_configured_name(self, config_factory):
+        cfg = config_factory()
+        cfg.data_dir.mkdir(parents=True)
+        (cfg.data_dir / "opencode-dev.db").write_bytes(b"")
+        (cfg.data_dir / "opencode-beta.db").write_bytes(b"")
+        assert cfg.db_path == cfg.data_dir / "opencode.db"
+        assert "missing" in cfg.db_path_source
+
 class TestModuleSingleton:
 
     def test_is_config_instance(self):

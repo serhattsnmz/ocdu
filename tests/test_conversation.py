@@ -4,7 +4,13 @@ from __future__ import annotations
 import json
 from ocdu.conversation import conversation_turns, load_session_messages
 from ocdu.db import Database
-from tests.factories import MessageFactory, PartFactory
+from tests.factories import (
+    MessageFactory,
+    PartFactory,
+    ProjectFactory,
+    SessionMessageFactory,
+    SessionV2Factory,
+)
 
 def _msg(mid: str, role: str, created: int = 1000, session: str = "s") -> dict:
     return MessageFactory(
@@ -145,3 +151,88 @@ class TestConversationTurns:
             ],
         }
         assert _turns(make_db, rows)[0].reply_text == ""
+
+def _v2_rows(*messages: dict) -> dict:
+    return {
+        "project": [ProjectFactory(id="prj0")],
+        "session_v2": [SessionV2Factory(id="s", project_id="prj0")],
+        "session_message": list(messages),
+    }
+
+def _v2_msg(mid: str, kind: str, seq: int, payload: dict) -> dict:
+    return SessionMessageFactory(id=mid, session_id="s", type=kind, seq=seq, data=json.dumps(payload))
+
+def _v2_turns(make_db, messages: list[dict]) -> list:
+    db = Database(make_db(_v2_rows(*messages), schema="v2"))
+    with db.open() as connection:
+        return conversation_turns(connection, "s")
+
+class TestV2Messages:
+
+    def test_orders_by_seq_and_skips_bookkeeping(self, make_db):
+        rows = _v2_rows(
+            _v2_msg("m2", "assistant", 2, {"time": {"created": 2}, "content": [{"type": "text", "text": "reply"}]}),
+            _v2_msg("m1", "user", 1, {"time": {"created": 1}, "text": "question"}),
+            _v2_msg("m3", "system", 3, {"time": {"created": 3}, "text": "bookkeeping"}),
+            _v2_msg("m4", "compaction", 4, {"time": {"created": 4}}),
+        )
+        db = Database(make_db(rows, schema="v2"))
+        with db.open() as connection:
+            messages = load_session_messages(connection, "s")
+        assert [message["info"]["id"] for message in messages] == ["m1", "m2"]
+        assert [message["info"]["role"] for message in messages] == ["user", "assistant"]
+
+    def test_pairs_turns_from_v2_store(self, make_db):
+        turns = _v2_turns(
+            make_db,
+            [
+                _v2_msg("m1", "user", 0, {"time": {"created": 10}, "text": "hello"}),
+                _v2_msg("m2", "assistant", 1, {"time": {"created": 11}, "content": [{"type": "text", "text": "hi"}]}),
+                _v2_msg("m3", "user", 2, {"time": {"created": 12}, "text": "again"}),
+            ],
+        )
+        assert [turn.user_text for turn in turns] == ["hello", "again"]
+        assert turns[0].reply_text == "hi"
+
+    def test_tool_state_is_normalized(self, make_db):
+        payload = {
+            "time": {"created": 11},
+            "content": [
+                {
+                    "type": "tool",
+                    "name": "shell",
+                    "state": {
+                        "status": "completed",
+                        "input": {"command": "dir"},
+                        "content": [{"type": "text", "text": "listing"}],
+                        "metadata": {"output": "listing"},
+                    },
+                },
+                {
+                    "type": "tool",
+                    "name": "bash",
+                    "state": {
+                        "status": "error",
+                        "input": {},
+                        "error": {"type": "tool.execution", "message": "denied"},
+                    },
+                },
+            ],
+        }
+        rows = _v2_rows(
+            _v2_msg("m1", "user", 0, {"time": {"created": 10}, "text": "q"}),
+            _v2_msg("m2", "assistant", 1, payload),
+        )
+        db = Database(make_db(rows, schema="v2"))
+        with db.open() as connection:
+            parts = load_session_messages(connection, "s")[1]["parts"]
+        assert parts[0]["state"]["output"] == "listing"
+        assert parts[0]["state"]["status"] == "completed"
+        assert parts[1]["state"]["error"] == "denied"
+
+    def test_v1_tables_are_the_fallback(self, make_db):
+        rows = {"message": [_msg("m1", "user", 100)], "part": [_part("p1", "m1", {"type": "text", "text": "old"})]}
+        db = Database(make_db(rows))
+        with db.open() as connection:
+            messages = load_session_messages(connection, "s")
+        assert messages[0]["info"]["role"] == "user"

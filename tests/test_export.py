@@ -15,7 +15,14 @@ from ocdu.export import (
     _format_part,
 )
 from ocdu.opencode import CliResult
-from tests.factories import MessageFactory, PartFactory, SessionFactory
+from tests.factories import (
+    MessageFactory,
+    PartFactory,
+    ProjectFactory,
+    SessionFactory,
+    SessionMessageFactory,
+    SessionV2Factory,
+)
 
 class TestSafeFilename:
 
@@ -202,3 +209,42 @@ class TestExportJson:
         monkeypatch.setattr(export_module, "export_session_json", lambda *_a, **_k: fake)
         with pytest.raises(RuntimeError):
             export_json(self._config(config_factory, tmp_path), "s1", tmp_path / "out.json")
+
+class TestMarkdownV2:
+
+    def test_renders_v2_transcript(self, make_db, config_factory, tmp_path):
+        rows = {
+            "project": [ProjectFactory(id="prj0")],
+            "session_v2": [
+                SessionV2Factory(
+                    id="s", project_id="prj0", title="V2 title", directory="/d",
+                    time_created=1_700_000_000_000, time_updated=1_700_000_001_000,
+                )
+            ],
+            "session_message": [
+                SessionMessageFactory(
+                    id="m1", session_id="s", type="user", seq=0,
+                    data=json.dumps({"time": {"created": 1}, "text": "hello"}),
+                ),
+                SessionMessageFactory(
+                    id="m2", session_id="s", type="assistant", seq=1,
+                    data=json.dumps(
+                        {
+                            "time": {"created": 2, "completed": 3000},
+                            "agent": "build",
+                            "model": {"id": "deepseek", "providerID": "commandcode"},
+                            "content": [{"type": "text", "text": "reply"}],
+                        }
+                    ),
+                ),
+            ],
+        }
+        db_path = make_db(rows, schema="v2")
+        cfg = config_factory(OPENCODE_DATA_DIR=str(db_path.parent), OPENCODE_DB_FILE=db_path.name)
+        dest = tmp_path / "out.md"
+        export_markdown(cfg, "s", dest)
+        text = dest.read_text(encoding="utf-8")
+        assert "# V2 title" in text
+        assert "hello" in text
+        assert "reply" in text
+        assert "commandcode/deepseek" in text

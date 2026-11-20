@@ -13,18 +13,25 @@ EXPECTED_KEYS = [
     "snapshot",
     "tool_output",
     "repos",
+    "shell",
     "state",
     "cache",
     "config",
 ]
 
+def _make_diff_dir(tmp_path) -> None:
+    """Create the v1 session_diff directory so it is tracked."""
+    (tmp_path / "data" / "storage" / "session_diff").mkdir(parents=True, exist_ok=True)
+
 class TestBuildRoots:
 
-    def test_order_and_keys(self, config_factory):
+    def test_order_and_keys(self, config_factory, tmp_path):
+        _make_diff_dir(tmp_path)
         roots = build_roots(config_factory())
         assert [root.key for root in roots] == EXPECTED_KEYS
 
-    def test_categories(self, config_factory):
+    def test_categories(self, config_factory, tmp_path):
+        _make_diff_dir(tmp_path)
         roots = {root.key: root for root in build_roots(config_factory())}
         assert roots["database"].category == CATEGORY_MANAGED
         assert roots["session_diff"].category == CATEGORY_MANAGED
@@ -33,6 +40,7 @@ class TestBuildRoots:
         assert roots["snapshot"].category == CATEGORY_INFO
         assert roots["tool_output"].category == CATEGORY_INFO
         assert roots["repos"].category == CATEGORY_INFO
+        assert roots["shell"].category == CATEGORY_INFO
         assert roots["state"].category == CATEGORY_LOCKED
         assert roots["cache"].category == CATEGORY_LOCKED
         assert roots["config"].category == CATEGORY_LOCKED
@@ -49,12 +57,14 @@ class TestBuildRoots:
         roots = {root.key: root for root in build_roots(config_factory(BACKUP_KEEP="7"))}
         assert "keep 7" in roots["backups"].note
 
-    def test_paths_derive_from_custom_data_dir(self, config_factory):
-        cfg = config_factory(OPENCODE_DATA_DIR="/custom/data")
+    def test_paths_derive_from_custom_data_dir(self, config_factory, tmp_path):
+        custom = tmp_path / "custom-data"
+        (custom / "storage" / "session_diff").mkdir(parents=True)
+        cfg = config_factory(OPENCODE_DATA_DIR=str(custom))
         roots = {root.key: root for root in build_roots(cfg)}
-        assert roots["database"].path == Path("/custom/data/opencode.db")
-        assert roots["session_diff"].path == Path("/custom/data/storage/session_diff")
-        assert roots["log"].path == Path("/custom/data/log")
+        assert roots["database"].path == custom / "opencode.db"
+        assert roots["session_diff"].path == custom / "storage" / "session_diff"
+        assert roots["log"].path == custom / "log"
 
     def test_locked_roots_use_configured_dirs(self, config_factory):
         cfg = config_factory(OPENCODE_STATE_DIR="/s", OPENCODE_CACHE_DIR="/c", OPENCODE_CONFIG_DIR="/k")

@@ -19,8 +19,7 @@ def _managed_roots(config: Config) -> list[RootEntry]:
     """Roots ocdu may clean or operate on directly."""
     data_dir = config.data_dir
     db_path = config.db_path
-
-    return [
+    roots = [
         RootEntry(
             key="database",
             label="Database",
@@ -32,28 +31,37 @@ def _managed_roots(config: Config) -> list[RootEntry]:
             category=CATEGORY_MANAGED,
             note="SQLite, WAL mode; sessions/messages/events",
         ),
-        RootEntry(
-            key="session_diff",
-            label="Session diffs",
-            path=data_dir / "storage" / "session_diff",
-            category=CATEGORY_MANAGED,
-            note="orphaned when a session is deleted",
-        ),
-        RootEntry(
-            key="backups",
-            label="Backups",
-            path=config.backup_dir,
-            category=CATEGORY_BACKUP,
-            note=f"ocdu archives (keep {config.backup_keep})",
-        ),
-        RootEntry(
-            key="log",
-            label="Log files",
-            path=data_dir / "log",
-            category=CATEGORY_MANAGED,
-            note="no automatic cleanup",
-        ),
     ]
+    diff_dir = data_dir / "storage" / "session_diff"
+    if diff_dir.is_dir():
+        roots.append(
+            RootEntry(
+                key="session_diff",
+                label="Session diffs",
+                path=diff_dir,
+                category=CATEGORY_MANAGED,
+                note="v1 legacy; orphaned when a session is deleted",
+            )
+        )
+    roots.extend(
+        [
+            RootEntry(
+                key="backups",
+                label="Backups",
+                path=config.backup_dir,
+                category=CATEGORY_BACKUP,
+                note=f"ocdu archives (keep {config.backup_keep})",
+            ),
+            RootEntry(
+                key="log",
+                label="Log files",
+                path=data_dir / "log",
+                category=CATEGORY_MANAGED,
+                note="no automatic cleanup",
+            ),
+        ]
+    )
+    return roots
 
 def _info_roots(config: Config) -> list[RootEntry]:
     """Roots shown for information; OpenCode manages them itself."""
@@ -80,6 +88,13 @@ def _info_roots(config: Config) -> list[RootEntry]:
             path=data_dir / "repos",
             category=CATEGORY_INFO,
             note="repository cache",
+        ),
+        RootEntry(
+            key="shell",
+            label="Shell output",
+            path=data_dir / "shell",
+            category=CATEGORY_INFO,
+            note="v2 shell command output cache",
         ),
     ]
 

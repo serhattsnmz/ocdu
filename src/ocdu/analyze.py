@@ -6,7 +6,7 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from .config import Config, config as default_config
-from .db import Database
+from .db import MODE_V2, V2_OWNED_TABLES, Database
 from .model import (
     DirectorySummary,
     OrphanReport,
@@ -69,8 +69,19 @@ def _load_session_maps(
             children.setdefault(parent, []).append(row["id"])
     return by_id, children
 
-def _own_session_size(row: dict, parts: dict, message_count: int) -> SessionSize:
+def _own_session_size(row: dict, parts: dict, message_count: int, mode: str) -> SessionSize:
     """Build the size record for a single session without its children."""
+    event_bytes = parts.get("event", 0)
+    message_bytes = parts.get("message", 0)
+    part_bytes = parts.get("part", 0)
+    session_message_bytes = parts.get("session_message", 0)
+    session_part_bytes = parts.get("session_part", 0)
+    session_inbox_bytes = parts.get("session_inbox", 0)
+    instruction_bytes = parts.get("instruction_entry", 0) + parts.get("instruction_state", 0)
+    todo_bytes = parts.get("todo", 0)
+    v2_owned = sum(parts.get(table, 0) for table in V2_OWNED_TABLES)
+    total = event_bytes + message_bytes + part_bytes + todo_bytes + v2_owned
+    delete_reclaim = v2_owned if mode == MODE_V2 else total
     return SessionSize(
         session_id=row["id"],
         title=row["title"],
@@ -78,15 +89,19 @@ def _own_session_size(row: dict, parts: dict, message_count: int) -> SessionSize
         is_root=row["parent_id"] is None,
         message_count=message_count,
         child_count=0,
-        event_bytes=parts.get("event", 0),
-        message_bytes=parts.get("message", 0),
-        part_bytes=parts.get("part", 0),
-        session_message_bytes=parts.get("session_message", 0),
-        todo_bytes=parts.get("todo", 0),
+        event_bytes=event_bytes,
+        message_bytes=message_bytes,
+        part_bytes=part_bytes,
+        session_message_bytes=session_message_bytes,
+        todo_bytes=todo_bytes,
         time_updated=int(row["time_updated"] or 0),
         tokens_input=int(row.get("tokens_input") or 0),
         tokens_output=int(row.get("tokens_output") or 0),
         cost=float(row.get("cost") or 0.0),
+        session_part_bytes=session_part_bytes,
+        session_inbox_bytes=session_inbox_bytes,
+        instruction_bytes=instruction_bytes,
+        delete_reclaim_bytes=delete_reclaim,
     )
 
 def _merge_session_sizes(base: SessionSize, extra: SessionSize) -> None:
@@ -95,6 +110,10 @@ def _merge_session_sizes(base: SessionSize, extra: SessionSize) -> None:
     base.message_bytes += extra.message_bytes
     base.part_bytes += extra.part_bytes
     base.session_message_bytes += extra.session_message_bytes
+    base.session_part_bytes += extra.session_part_bytes
+    base.session_inbox_bytes += extra.session_inbox_bytes
+    base.instruction_bytes += extra.instruction_bytes
+    base.delete_reclaim_bytes += extra.delete_reclaim_bytes
     base.todo_bytes += extra.todo_bytes
     base.message_count += extra.message_count
     base.child_count += 1 + extra.child_count
@@ -108,12 +127,15 @@ def _aggregate_session(
     children: dict[str, list[str]],
     per_session: dict[str, dict],
     message_counts: dict[str, int],
+    mode: str,
 ) -> SessionSize:
     """Return a session with all descendant sizes folded in."""
     row = by_id[session_id]
-    result = _own_session_size(row, per_session.get(session_id, {}), message_counts.get(session_id, 0))
+    result = _own_session_size(row, per_session.get(session_id, {}), message_counts.get(session_id, 0), mode)
     for child_id in children.get(session_id, []):
-        _merge_session_sizes(result, _aggregate_session(child_id, by_id, children, per_session, message_counts))
+        _merge_session_sizes(
+            result, _aggregate_session(child_id, by_id, children, per_session, message_counts, mode)
+        )
     return result
 
 def session_sizes(
@@ -131,13 +153,14 @@ def session_sizes(
     by_id, children = _load_session_maps(db, connection)
     per_session = db.size_by_session(connection)
     message_counts = db.message_counts(connection)
+    mode = db.effective_mode(connection)
 
     if roots_only:
         targets = [sid for sid, row in by_id.items() if row["parent_id"] is None]
-        return [_aggregate_session(sid, by_id, children, per_session, message_counts) for sid in targets]
+        return [_aggregate_session(sid, by_id, children, per_session, message_counts, mode) for sid in targets]
 
     sessions = [
-        _own_session_size(row, per_session.get(sid, {}), message_counts.get(sid, 0))
+        _own_session_size(row, per_session.get(sid, {}), message_counts.get(sid, 0), mode)
         for sid, row in by_id.items()
     ]
     for session in sessions:
@@ -196,4 +219,5 @@ def orphan_report(
                 report.orphan_session_diff_files.append(file_path)
                 report.orphan_session_diff_bytes += file_size(file_path)
 
+    report.ghosts = db.legacy_ghost_report(connection)
     return report

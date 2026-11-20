@@ -163,7 +163,9 @@ class TestSessionsAndDetail:
                 app.push_screen(DetailScreen(_session_size()))
                 await settle(app, pilot)
                 detail = app.screen
-                assert "TOTAL (delete removes)" in detail._build_text()
+                text = detail._build_text()
+                assert "payload total" in text
+                assert "delete reclaims" in text
 
         run_tui(scenario)
 
@@ -1582,6 +1584,66 @@ class TestPromptScreen:
                 screen.dismiss = lambda value=None: dismissed.append(value)
                 screen.action_copy_or_cancel()
                 assert dismissed == [None]
+
+        run_tui(scenario)
+
+class TestUncertainLayoutGuard:
+
+    def _uncertain_rows(self) -> dict:
+        return {
+            "project": [ProjectFactory(id="prj0")],
+            "session": [SessionFactory(id="ses1", project_id="prj0", title="Hello", directory="/work/dir")],
+        }
+
+    def test_guard_allows_a_known_layout(self, run_tui, tui_env):
+        tui_env()
+
+        async def scenario():
+            app = OcduApp()
+            async with app.run_test() as pilot:
+                app.push_screen(DetailScreen(_session_size()))
+                await settle(app, pilot)
+                assert app.screen.allow_destructive() is True
+
+        run_tui(scenario)
+
+    def test_guard_blocks_a_half_migrated_layout(self, run_tui, tui_env):
+        tui_env(self._uncertain_rows(), schema="v2")
+
+        async def scenario():
+            app = OcduApp()
+            async with app.run_test() as pilot:
+                app.push_screen(DetailScreen(_session_size()))
+                await settle(app, pilot)
+                assert app.screen.allow_destructive() is False
+
+        run_tui(scenario)
+
+    def test_delete_is_not_prompted_when_blocked(self, run_tui, tui_env):
+        tui_env(self._uncertain_rows(), schema="v2")
+
+        async def scenario():
+            app = OcduApp()
+            async with app.run_test() as pilot:
+                app.push_screen(DetailScreen(_session_size()))
+                await settle(app, pilot)
+                screen = app.screen
+                screen.action_delete_session()
+                await pilot.pause()
+                assert type(screen) is DetailScreen
+
+        run_tui(scenario)
+
+    def test_prune_is_not_prompted_when_blocked(self, run_tui, tui_env):
+        tui_env(self._uncertain_rows(), schema="v2")
+
+        async def scenario():
+            app = OcduApp()
+            async with app.run_test() as pilot:
+                screen = app.screen
+                screen.action_do_prune()
+                await pilot.pause()
+                assert app.screen is screen
 
         run_tui(scenario)
 

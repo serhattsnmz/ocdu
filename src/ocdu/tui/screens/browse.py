@@ -9,7 +9,7 @@ from rich.markup import escape
 from rich.text import Text
 from ...analyze import directory_summaries, scan_roots
 from ...config import config
-from ...db import Database
+from ...db import MODE_UNCERTAIN, Database
 from ...model import CATEGORY_ORDER, DirectorySummary, ScanReport
 from ...opencode import delete_session
 from ...paths import build_roots
@@ -33,6 +33,7 @@ class BrowseScreen(OcduScreen):
         """Initialize the screen with an empty summary list."""
         super().__init__()
         self.summaries: list[DirectorySummary] = []
+        self._layout_warned = False
 
     def compose(self) -> ComposeResult:
         """Compose the header, info panel, directory table and footer."""
@@ -67,9 +68,26 @@ class BrowseScreen(OcduScreen):
         with db.open() as connection:
             return directory_summaries(db, connection)
 
+    def _warn_layout(self) -> None:
+        """Warn once when the database layout cannot be trusted."""
+        if self._layout_warned:
+            return
+        db = Database(config.db_path)
+        with db.open() as connection:
+            mode = db.store_mode(connection)
+        if mode == MODE_UNCERTAIN:
+            self._layout_warned = True
+            self.app.notify(
+                "Uncertain OpenCode database layout: showing read-only data and "
+                "disabling destructive actions.",
+                severity="warning",
+                timeout=10,
+            )
+
     def _populate(self, summaries: list[DirectorySummary]) -> None:
         """Fill the directory table with the loaded summaries."""
         self.summaries = summaries
+        self._warn_layout()
         table = self.query_one("#dirs", DataTable)
         table.clear()
         for summary in summaries:
@@ -133,6 +151,8 @@ class BrowseScreen(OcduScreen):
 
     def action_delete_directory(self) -> None:
         """Delete every root session in the selected directory."""
+        if not self.allow_destructive():
+            return
         summary = self._selected_summary()
         if summary is None:
             return

@@ -3,14 +3,27 @@
 from __future__ import annotations
 import sqlite3
 import pytest
-from ocdu.db import Database, _change_counter, _database_state, _readonly_uri
+from ocdu.db import (
+    MODE_UNCERTAIN,
+    MODE_V1,
+    MODE_V2,
+    Database,
+    _change_counter,
+    _database_state,
+    _readonly_uri,
+)
 from tests.factories import (
     EventFactory,
+    InstructionEntryFactory,
+    InstructionStateFactory,
     MessageFactory,
     PartFactory,
     ProjectFactory,
     SessionFactory,
+    SessionInboxFactory,
     SessionMessageFactory,
+    SessionPartFactory,
+    SessionV2Factory,
     TodoFactory,
 )
 
@@ -238,3 +251,117 @@ class TestMetadataQueries:
         db = Database(make_db(rows))
         with db.open() as connection:
             assert db.root_session_ids(connection, "/d") == ["ses1", "ses2"]
+
+def _v2_rows() -> dict:
+    return {
+        "project": [ProjectFactory(id="prj0")],
+        "session": [SessionFactory(id="ses1", project_id="prj0", directory="/d", title="legacy title")],
+        "session_v2": [SessionV2Factory(id="ses1", project_id="prj0", directory="/d", title="v2 title")],
+    }
+
+class TestStoreMode:
+
+    def test_v1_when_session_v2_is_missing(self, make_db):
+        db = Database(make_db(_base_rows()))
+        with db.open() as connection:
+            assert db.store_mode(connection) == MODE_V1
+
+    def test_v2_with_completed_migration(self, make_db):
+        db = Database(make_db(_v2_rows(), schema="v2"))
+        with db.open() as connection:
+            assert db.store_mode(connection) == MODE_V2
+
+    def test_both_empty_counts_as_v2(self, make_db):
+        db = Database(make_db(schema="v2"))
+        with db.open() as connection:
+            assert db.store_mode(connection) == MODE_V2
+
+    def test_empty_v2_with_legacy_rows_is_uncertain(self, make_db):
+        rows = {"project": [ProjectFactory(id="prj0")], "session": [SessionFactory(id="ses1")]}
+        db = Database(make_db(rows, schema="v2"))
+        with db.open() as connection:
+            assert db.store_mode(connection) == MODE_UNCERTAIN
+            assert db.effective_mode(connection) == MODE_V1
+
+    def test_missing_migration_marker_is_uncertain(self, make_db):
+        db = Database(make_db(_v2_rows(), schema="v2", migration=False))
+        with db.open() as connection:
+            assert db.store_mode(connection) == MODE_UNCERTAIN
+            assert db.effective_mode(connection) == MODE_V2
+
+class TestV2Reads:
+
+    def test_session_rows_prefer_the_v2_table(self, make_db):
+        db = Database(make_db(_v2_rows(), schema="v2"))
+        with db.open() as connection:
+            rows = db.session_rows(connection)
+        assert [row["title"] for row in rows] == ["v2 title"]
+
+    def test_session_row_finds_v2_only_session(self, make_db):
+        rows = _v2_rows()
+        rows["session_v2"].append(SessionV2Factory(id="ses2", project_id="prj0", directory="/d", title="new"))
+        db = Database(make_db(rows, schema="v2"))
+        with db.open() as connection:
+            assert db.session_row(connection, "ses2")["title"] == "new"
+            assert db.session_row(connection, "ghost") is None
+
+    def test_message_counts_use_transcript_types(self, make_db):
+        rows = _v2_rows()
+        rows["session_message"] = [
+            SessionMessageFactory(id="sm1", session_id="ses1", type="user", data="{}", seq=0),
+            SessionMessageFactory(id="sm2", session_id="ses1", type="assistant", data="{}", seq=1),
+            SessionMessageFactory(id="sm3", session_id="ses1", type="system", data="{}", seq=2),
+            SessionMessageFactory(id="sm4", session_id="ses1", type="idle", data="{}", seq=3),
+        ]
+        db = Database(make_db(rows, schema="v2"))
+        with db.open() as connection:
+            assert db.message_counts(connection) == {"ses1": 2}
+
+    def test_size_includes_every_v2_payload_table(self, make_db):
+        rows = _v2_rows()
+        rows["session_message"] = [SessionMessageFactory(id="sm1", session_id="ses1", data="msg")]
+        rows["session_part"] = [SessionPartFactory(message_id="sm1", session_id="ses1", data="part")]
+        rows["session_inbox"] = [SessionInboxFactory(id="in1", session_id="ses1", payload="inbox")]
+        rows["instruction_entry"] = [InstructionEntryFactory(session_id="ses1", key="k", value="entry")]
+        rows["instruction_state"] = [
+            InstructionStateFactory(session_id="ses1", initial_values="aa", current_values="bbb")
+        ]
+        db = Database(make_db(rows, schema="v2"))
+        with db.open() as connection:
+            parts = db.size_by_session(connection)["ses1"]
+        assert parts["session_message"] == blen("msg")
+        assert parts["session_part"] == blen("part")
+        assert parts["session_inbox"] == blen("inbox")
+        assert parts["instruction_entry"] == blen("entry")
+        assert parts["instruction_state"] == blen("aa") + blen("bbb")
+
+    def test_orphan_events_are_ignored_in_v2(self, make_db):
+        rows = _v2_rows()
+        rows["event_sequence"] = [{"aggregate_id": "gone", "seq": 1}]
+        rows["event"] = [EventFactory(id="e1", aggregate_id="gone", data="aaaa")]
+        db = Database(make_db(rows, schema="v2"))
+        with db.open() as connection:
+            assert db.orphan_event_bytes(connection) == (0, 0)
+
+    def test_legacy_ghost_report(self, make_db):
+        rows = _v2_rows()
+        rows["session"].append(SessionFactory(id="ghost", project_id="prj0"))
+        rows["message"] = [MessageFactory(id="gm", session_id="ghost", data="mmmm")]
+        rows["part"] = [PartFactory(id="gp", message_id="gm", session_id="ghost", data="ppp")]
+        rows["todo"] = [TodoFactory(session_id="ghost", content="todo")]
+        db = Database(make_db(rows, schema="v2"))
+        with db.open() as connection:
+            report = db.legacy_ghost_report(connection)
+        assert report.sessions == 1
+        assert report.session_ids == ["ghost"]
+        assert report.messages == 1
+        assert report.parts == 1
+        assert report.todos == 1
+        assert report.bytes == blen("mmmm") + blen("ppp") + blen("todo")
+
+    def test_session_ids_merge_both_tables(self, make_db):
+        rows = _v2_rows()
+        rows["session_v2"].append(SessionV2Factory(id="ses2", project_id="prj0"))
+        db = Database(make_db(rows, schema="v2"))
+        with db.open() as connection:
+            assert db.session_ids(connection) == {"ses1", "ses2"}

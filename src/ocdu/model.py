@@ -57,7 +57,7 @@ class ScanReport:
 
 @dataclass
 class SessionSize:
-    """Aggregated size of everything a session delete would remove."""
+    """Aggregated payload size of one session across the v1 and v2 stores."""
 
     session_id: str
     title: str
@@ -74,17 +74,29 @@ class SessionSize:
     tokens_input: int = 0
     tokens_output: int = 0
     cost: float = 0.0
+    session_part_bytes: int = 0
+    session_inbox_bytes: int = 0
+    instruction_bytes: int = 0
+    delete_reclaim_bytes: int = 0
 
     @property
     def total_bytes(self) -> int:
-        """Return the summed size of all session artifacts."""
+        """Return every payload byte attributed to the session (v1 + v2)."""
         return (
             self.event_bytes
             + self.message_bytes
             + self.part_bytes
             + self.session_message_bytes
             + self.todo_bytes
+            + self.session_part_bytes
+            + self.session_inbox_bytes
+            + self.instruction_bytes
         )
+
+    @property
+    def legacy_remaining_bytes(self) -> int:
+        """Return the bytes OpenCode's delete leaves behind (v2 only)."""
+        return max(0, self.total_bytes - self.delete_reclaim_bytes)
 
 @dataclass
 class MessageTurn:
@@ -107,6 +119,17 @@ class DirectorySummary:
     exists: bool
 
 @dataclass
+class LegacyGhostReport:
+    """Legacy v1 rows whose session no longer exists in the v2 store."""
+
+    sessions: int = 0
+    messages: int = 0
+    parts: int = 0
+    todos: int = 0
+    bytes: int = 0
+    session_ids: list[str] = field(default_factory=list)
+
+@dataclass
 class OrphanReport:
     """Provably-orphaned data that ocdu may clean."""
 
@@ -114,6 +137,7 @@ class OrphanReport:
     orphan_event_bytes: int = 0
     orphan_session_diff_files: list[Path] = field(default_factory=list)
     orphan_session_diff_bytes: int = 0
+    ghosts: LegacyGhostReport = field(default_factory=LegacyGhostReport)
 
     @property
     def event_bytes(self) -> int:
@@ -127,8 +151,13 @@ class OrphanReport:
 
     @property
     def total_bytes(self) -> int:
-        """Return the combined size of all orphaned data in bytes."""
+        """Return the size of orphans removed by a default prune, in bytes."""
         return self.orphan_event_bytes + self.orphan_session_diff_bytes
+
+    @property
+    def ghost_bytes(self) -> int:
+        """Return the size of legacy v1 leftovers, in bytes."""
+        return self.ghosts.bytes
 
 @dataclass
 class BackupResult:
@@ -148,11 +177,12 @@ class PruneResult:
     orphan_event_bytes: int = 0
     session_diff_files: int = 0
     session_diff_bytes: int = 0
+    legacy_ghosts: LegacyGhostReport = field(default_factory=LegacyGhostReport)
 
     @property
     def freed_bytes(self) -> int:
         """Return the total number of bytes reclaimed."""
-        return self.orphan_event_bytes + self.session_diff_bytes
+        return self.orphan_event_bytes + self.session_diff_bytes + self.legacy_ghosts.bytes
 
 @dataclass
 class VacuumResult:

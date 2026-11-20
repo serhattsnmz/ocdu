@@ -4,7 +4,7 @@ from __future__ import annotations
 import re
 from ocdu.db import Database
 from ocdu.stats import token_stats
-from tests.factories import ProjectFactory, SessionFactory
+from tests.factories import ProjectFactory, SessionFactory, SessionV2Factory
 
 def _rows() -> dict:
     return {
@@ -65,3 +65,24 @@ class TestTokenStats:
         report = _report(make_db)
         assert len(report.by_day) == 2
         assert all(re.fullmatch(r"\d{4}-\d{2}-\d{2}", stat.day) for stat in report.by_day)
+
+def test_v2_store_reads_session_v2(make_db):
+    rows = {
+        "project": [ProjectFactory(id="prj0")],
+        "session": [SessionFactory(id="legacy", project_id="prj0", cost=99.0, tokens_input=999)],
+        "session_v2": [
+            SessionV2Factory(
+                id="v2", project_id="prj0", model='{"providerID": "anthropic", "id": "claude"}',
+                cost=1.0, tokens_input=10, tokens_output=5, tokens_reasoning=2,
+                directory="/a", time_created=1_700_000_000_000,
+            )
+        ],
+    }
+    db = Database(make_db(rows, schema="v2"))
+    with db.open() as connection:
+        report = token_stats(db, connection)
+    assert report.totals.sessions == 1
+    assert report.totals.cost == 1.0
+    assert report.totals.tokens_input == 10
+    assert report.by_model[0].provider == "anthropic"
+    assert report.by_directory[0].directory == "/a"

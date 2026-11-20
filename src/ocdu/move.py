@@ -20,6 +20,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlparse
 from .config import Config
+from .db import MODE_UNCERTAIN, MODE_V2, Database
+from .opencode import api_message, api_not_found, move_session_api
 
 _SCP_RE = re.compile(r"^([^@/:]+@)?([^/:]+):(.+)$")
 
@@ -42,6 +44,7 @@ class MoveResult:
     project_id: str
     path: str
     moved_sessions: int
+    deferred: bool = False
 
 def _run_git(directory: Path, args: list[str]) -> str | None:
     """Run a git command and return its stripped stdout, or ``None`` on failure."""
@@ -177,12 +180,15 @@ def _ensure_project_row(connection: sqlite3.Connection, project: TargetProject) 
     )
 
 def descendants(connection: sqlite3.Connection, session_id: str) -> list[str]:
-    """Return all descendant session ids (fetched with a single query)."""
+    """Return all descendant session ids across the v1 and v2 tables."""
+    tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     children: dict[str, list[str]] = {}
-    for row in connection.execute(
-        "SELECT id, parent_id FROM session WHERE parent_id IS NOT NULL"
-    ):
-        children.setdefault(row["parent_id"], []).append(row["id"])
+    for table in ("session", "session_v2"):
+        if table not in tables:
+            continue
+        query = f"SELECT id, parent_id FROM {table} WHERE parent_id IS NOT NULL"
+        for row in connection.execute(query):
+            children.setdefault(row["parent_id"], []).append(row["id"])
     result: list[str] = []
     queue = [session_id]
     while queue:
@@ -191,6 +197,36 @@ def descendants(connection: sqlite3.Connection, session_id: str) -> list[str]:
             queue.append(child)
     return result
 
+def _move_v1(
+    config: Config,
+    session_id: str,
+    row: dict,
+    project: TargetProject,
+    ids: list[str],
+) -> MoveResult:
+    """Move a session by rewriting the v1 ``session`` rows."""
+    new_directory = project.directory.as_posix()
+    new_path = compute_path(project.worktree, str(project.directory))
+    connection = sqlite3.connect(str(config.db_path), timeout=30.0)
+    connection.execute("PRAGMA foreign_keys = ON")
+    try:
+        _ensure_project_row(connection, project)
+        connection.executemany(
+            "UPDATE session SET directory = ?, path = ?, project_id = ? WHERE id = ?",
+            [(new_directory, new_path, project.project_id, sid) for sid in ids],
+        )
+        connection.commit()
+    finally:
+        connection.close()
+    return MoveResult(
+        session_id=session_id,
+        from_directory=row["directory"],
+        to_directory=new_directory,
+        project_id=project.project_id,
+        path=new_path,
+        moved_sessions=len(ids),
+    )
+
 def move_session(
     config: Config,
     session_id: str,
@@ -198,40 +234,39 @@ def move_session(
     *,
     force: bool = False,
 ) -> MoveResult:
-    """Move a session and its children to ``target``. Returns a ``MoveResult``."""
+    """Move a session to ``target``. Returns a ``MoveResult``.
+
+    OpenCode v2 owns an event-sourced store, so the move is delegated to the
+    ``session.move`` API. v1 databases keep the direct row rewrite.
+    """
     target = target.expanduser()
     if not target.is_dir() and not force:
         raise FileNotFoundError(f"target directory does not exist: {target}")
 
-    connection = sqlite3.connect(str(config.db_path), timeout=30.0)
-    connection.row_factory = sqlite3.Row
-    connection.execute("PRAGMA foreign_keys = ON")
-    try:
-        row = connection.execute(
-            "SELECT id, directory, parent_id FROM session WHERE id = ?", (session_id,)
-        ).fetchone()
-        if row is None:
-            raise ValueError(f"session not found: {session_id}")
+    db = Database(config.db_path)
+    with db.open() as connection:
+        mode = db.store_mode(connection)
+        row = db.session_row(connection, session_id)
+        ids = [session_id, *descendants(connection, session_id)] if row else []
+    if row is None:
+        raise ValueError(f"session not found: {session_id}")
+    if mode == MODE_UNCERTAIN:
+        raise RuntimeError("uncertain OpenCode database layout; moving is disabled")
 
-        project = resolve_target(target)
-        new_directory = project.directory.as_posix()
-        new_path = compute_path(project.worktree, str(project.directory))
-
-        _ensure_project_row(connection, project)
-        ids = [session_id, *descendants(connection, session_id)]
-        connection.executemany(
-            "UPDATE session SET directory = ?, path = ?, project_id = ? WHERE id = ?",
-            [(new_directory, new_path, project.project_id, sid) for sid in ids],
-        )
-        connection.commit()
-
+    project = resolve_target(target)
+    if mode == MODE_V2:
+        result = move_session_api(config, session_id, target)
+        if not result.ok:
+            if api_not_found(result):
+                raise ValueError(f"session not found: {session_id}")
+            raise RuntimeError(api_message(result))
         return MoveResult(
             session_id=session_id,
             from_directory=row["directory"],
-            to_directory=new_directory,
+            to_directory=project.directory.as_posix(),
             project_id=project.project_id,
-            path=new_path,
-            moved_sessions=len(ids),
+            path=compute_path(project.worktree, str(project.directory)),
+            moved_sessions=1,
+            deferred=True,
         )
-    finally:
-        connection.close()
+    return _move_v1(config, session_id, row, project, ids)

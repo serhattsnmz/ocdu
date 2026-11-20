@@ -3,22 +3,28 @@
 An `ncdu`-style TUI to inspect and safely clean everything OpenCode stores on
 your machine: sessions, messages, events, snapshots, logs and more.
 
+ocdu works with **both OpenCode v1 and v2**. It detects the store layout
+(`session`/`message`/`part` for v1, `session_v2`/`session_message` for v2) and
+keeps destructive commands disabled when the layout looks half-migrated.
+
 ocdu never deletes anything on its own. Inspection is read-only, deletion is
 delegated to the official `opencode` CLI, and every destructive command is a
-dry-run unless you pass `--yes`. The only write ocdu performs itself is toggling
-a session's favourite flag in OpenCode's TUI state file (the `f` key).
+dry-run unless you pass `--yes`. Rename and move are delegated to the OpenCode
+API in v2. The only file ocdu writes itself is the session favourite flag in
+OpenCode's TUI state file (the `f` key).
 
 ## What it inspects
 
 | Root | Path | Category |
 |---|---|---|
 | Database | `<data>/opencode.db` (+ `-wal`, `-shm`) | managed |
-| Session diffs | `<data>/storage/session_diff/` | managed |
+| Session diffs | `<data>/storage/session_diff/` (v1 only; hidden when absent) | managed |
 | Backups | `<data>/backups/` (ocdu archives) | managed |
 | Log files | `<data>/log/` | managed |
 | Snapshots | `<data>/snapshot/` | info |
 | Tool output | `<data>/tool-output/` | info |
 | Repositories | `<data>/repos/` | info |
+| Shell output | `<data>/shell/` (v2 shell cache) | info |
 | State | `~/.local/state/opencode/` | locked |
 | Cache | `~/.cache/opencode/` | locked |
 | Config | `~/.config/opencode/` | locked |
@@ -68,6 +74,7 @@ uv run ocdu check                        # integrity check + environment probe
 # maintenance
 uv run ocdu delete <sessionID> [--yes]   # delete via `opencode session delete`
 uv run ocdu prune [--yes] [--backup]     # remove provably-orphaned data
+uv run ocdu prune --legacy-ghosts --yes  # also delete leftover v1 rows (opt-in)
 uv run ocdu vacuum [--yes] [--force]     # checkpoint + VACUUM the database
 uv run ocdu checkpoint                   # checkpoint the WAL only
 uv run ocdu backup                       # create a backup archive (keep last N)
@@ -159,6 +166,16 @@ Example structure (every key, with its default):
 The file location is fixed; setting `OPENCODE_CONFIG_DIR` only changes where
 OpenCode's own config data is read from, not where `ocdu-ui.json` lives.
 
+OpenCode's own `OPENCODE_DB` environment variable wins over `OPENCODE_DB_FILE`
+(absolute paths are used as-is, relative ones resolve against
+`OPENCODE_DATA_DIR`). When the configured database file is missing and exactly
+one `opencode-*.db` file exists (non-`prod` channels), ocdu uses that file.
+When `OPENCODE_DB` is set, ocdu also passes `--standalone` to every
+`opencode` CLI/API call so it targets that file instead of the shared service.
+In fact every call exports the resolved path as `OPENCODE_DB` to the
+subprocess, and a non-default database (another channel, a custom file) also
+gets `--standalone`, so the CLI can never operate on a different copy than the
+one ocdu reads. `ocdu check` prints the resolved path and its source.
 | Key | Default | Purpose |
 |---|---|---|
 | `OPENCODE_DATA_DIR` | `~/.local/share/opencode` | OpenCode data root |
@@ -181,25 +198,43 @@ OpenCode's own config data is read from, not where `ocdu-ui.json` lives.
 
 - **Delete** runs the official `opencode session delete <id>`, so OpenCode's own
   cascade applies (child sessions, events, projections). ocdu never removes
-  session rows by hand.
-- **Prune** removes only *provably-orphaned* data: event aggregates with no
-  owning session, and `session_diff` files whose session no longer exists.
-  Deleting a session leaves its `session_diff` file behind, so this is the safe
-  way to clean those up.
+  session rows by hand. In v2 OpenCode leaves the legacy v1 rows behind; ocdu
+  prints a hint when that happens.
+- **Prune** removes only *provably-orphaned* data: v1 event aggregates with no
+  owning session, and `session_diff` files whose session no longer exists (v1
+  only). `--legacy-ghosts` additionally deletes v1 `session` / `message` /
+  `part` / `todo` rows whose session is gone from `session_v2`. That cleanup is
+  opt-in, takes a backup first, and aborts if the backup fails. There is no
+  opt-out: the CLI always archives before deleting legacy rows. The ghost set is
+  re-read inside the write transaction, so a concurrent migration cannot turn a
+  live session into a target.
+- **Uncertain layout.** A half-migrated database cannot tell which sessions are
+  live, so destructive actions are refused: `prune` / `vacuum` / `checkpoint` /
+  `clean-logs` / `move` with `--yes`, `delete --yes`, `rename`, and the TUI
+  equivalents. Dry runs and reads keep working, and `ocdu check` prints the
+  detected store plus any legacy leftovers.
 - **VACUUM** is a separate step. Because `auto_vacuum` is off, deleting rows
   frees pages but does not shrink the file until VACUUM runs. Close OpenCode
   first; use `--force` to override the running-instance check.
 - **Backup** takes a consistent snapshot with the SQLite online backup API
   (WAL-safe), VACUUMs the snapshot, and stores the database plus any touched
   files in a single zip. Only the newest `BACKUP_KEEP` archives are kept.
-- **Export** writes a Markdown transcript (built locally) or an
-  OpenCode-compatible JSON file (produced by `opencode export`, so it can be
-  re-imported with `opencode import`).
-- **Move** rewrites the session's `directory`, `path` and `project_id` (and
-  those of its subagent children). The target project id is resolved the same
-  way OpenCode does it: git remote hash → `.git/opencode` cache → root commit →
-  `global`. Cross-project moves may break `revert` history, so a backup is
-  offered.
+- **Export** writes a Markdown transcript (built locally from the v1 or v2
+  store) or an OpenCode-compatible JSON file (produced by
+  `opencode session export`, so it can be re-imported with
+  `opencode session import`).
+- **Move** is delegated to the OpenCode API (`session.move`) in v2. That queues
+  the move in the session inbox; OpenCode applies it the next time the session
+  runs, so ocdu reports "move queued" rather than a completed move. The queue
+  entry carries the target project and location; whether child (fork/parent)
+  sessions follow is decided by OpenCode at apply time, so ocdu reports
+  `moved_sessions=1`. In v1 it rewrites the session's `directory`, `path` and
+  `project_id` (and those of its subagent children). The target project id is
+  resolved the same way OpenCode does it: git remote hash → `.git/opencode`
+  cache → root commit → `global`. Cross-project moves may break `revert`
+  history, so a backup is offered.
+- **Rename** is delegated to `session.update` in v2 and rewrites the v1 row
+  otherwise.
 - **Pin** toggles the session's favourite flag in OpenCode's TUI state file
   (`<state>/session.json`). ocdu rewrites only the `pinned` list, preserves any
   other keys, and writes atomically. The Sessions list shows a ★ column; Detail
@@ -208,10 +243,23 @@ OpenCode's own config data is read from, not where `ocdu-ui.json` lives.
 
 ## Size semantics
 
-A session's size is the sum of **everything `opencode session delete` removes**:
-its `event`, `message`, `part`, `session_message` and `todo` rows, plus those of
-all descendant (subagent) sessions. Sizes use UTF-8 byte length
-(`length(cast(x AS blob))`), so they match on-disk usage.
+ocdu reports two numbers per session:
+
+- **payload** — every payload byte attributed to the session across both
+  stores: `event` + `message` + `part` + `session_message` + `session_part` +
+  `session_inbox` + `instruction_entry` / `instruction_state` + `todo`,
+  including all descendant (subagent) sessions. These are logical JSON bytes
+  (UTF-8, `length(cast(x AS blob))`), not SQLite page usage; `VACUUM` is needed
+  to shrink the file.
+- **delete reclaims** — what `opencode session delete` actually removes. In v2
+  that is the `session_v2` projection (`session_message`, `session_part`,
+  `session_inbox`, `instruction_*` and the `event_sequence` row); the legacy v1
+  `session` / `message` / `part` / `todo` rows stay behind. In v1 it equals the
+  payload.
+
+The Detail screen shows the payload, the delete reclaim and the legacy
+remainder separately. Clean the remainder with `ocdu prune --legacy-ghosts` and
+then run `ocdu vacuum` to return the space to the filesystem.
 
 ## Make commands
 

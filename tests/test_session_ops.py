@@ -3,8 +3,10 @@
 from __future__ import annotations
 import sqlite3
 import pytest
+import ocdu.session_ops as session_ops
+from ocdu.opencode import CliResult
 from ocdu.session_ops import set_title
-from tests.factories import ProjectFactory, SessionFactory
+from tests.factories import ProjectFactory, SessionFactory, SessionV2Factory
 
 def _config(config_factory, db_path):
     return config_factory(OPENCODE_DATA_DIR=str(db_path.parent), OPENCODE_DB_FILE=db_path.name)
@@ -55,3 +57,49 @@ class TestSetTitle:
         finally:
             connection.close()
         assert title == "New title"
+
+def _v2_rows() -> dict:
+    return {
+        "project": [ProjectFactory(id="prj0")],
+        "session": [SessionFactory(id="ses1", project_id="prj0", title="old")],
+        "session_v2": [SessionV2Factory(id="ses1", project_id="prj0", title="old")],
+    }
+
+class TestSetTitleV2:
+
+    def test_delegates_to_the_api(self, make_db, config_factory, monkeypatch):
+        calls = []
+
+        def fake_rename(config, session_id, title, directory=None):
+            calls.append((session_id, title))
+            return CliResult([], 0, "{}", "")
+
+        monkeypatch.setattr(session_ops, "rename_session", fake_rename)
+        db_path = make_db(_v2_rows(), schema="v2")
+        assert set_title(_config(config_factory, db_path), "ses1", " New ") is True
+        assert calls == [("ses1", "New")]
+
+    def test_not_found_returns_false(self, make_db, config_factory, monkeypatch):
+        monkeypatch.setattr(
+            session_ops,
+            "rename_session",
+            lambda *_args, **_kwargs: CliResult([], 1, '{"_tag": "SessionNotFoundError"}', ""),
+        )
+        db_path = make_db(_v2_rows(), schema="v2")
+        assert set_title(_config(config_factory, db_path), "ghost", "x") is False
+
+    def test_api_error_raises(self, make_db, config_factory, monkeypatch):
+        monkeypatch.setattr(
+            session_ops,
+            "rename_session",
+            lambda *_args, **_kwargs: CliResult([], 1, '{"_tag": "SessionBusyError", "message": "busy"}', ""),
+        )
+        db_path = make_db(_v2_rows(), schema="v2")
+        with pytest.raises(RuntimeError, match="busy"):
+            set_title(_config(config_factory, db_path), "ses1", "x")
+
+    def test_uncertain_layout_is_rejected(self, make_db, config_factory):
+        rows = {"project": [ProjectFactory(id="prj0")], "session": [SessionFactory(id="ses1", project_id="prj0")]}
+        db_path = make_db(rows, schema="v2")
+        with pytest.raises(RuntimeError, match="uncertain"):
+            set_title(_config(config_factory, db_path), "ses1", "x")

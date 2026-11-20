@@ -9,6 +9,7 @@ from ocdu.cleanup import (
     _db_total,
     checkpoint,
     clean_logs,
+    delete_legacy_ghosts,
     delete_orphan_events,
     delete_orphan_session_diff,
     integrity_check,
@@ -18,7 +19,15 @@ from ocdu.cleanup import (
 )
 from ocdu.db import Database
 from ocdu.model import VacuumResult
-from tests.factories import EventFactory, ProjectFactory, SessionFactory
+from tests.factories import (
+    EventFactory,
+    MessageFactory,
+    PartFactory,
+    ProjectFactory,
+    SessionFactory,
+    SessionV2Factory,
+    TodoFactory,
+)
 from tests.helpers import age_file
 
 def blen(text: str) -> int:
@@ -201,4 +210,86 @@ class TestCleanLogs:
         monkeypatch.setattr(Path, "unlink", _failing_unlink)
         assert clean_logs(cfg, 0) == (0, 0)
         assert old.exists()
+
+def _v2_ghost_rows() -> dict:
+    return {
+        "project": [ProjectFactory(id="prj0")],
+        "session": [
+            SessionFactory(id="ses_live", project_id="prj0"),
+            SessionFactory(id="ses_ghost", project_id="prj0"),
+        ],
+        "session_v2": [SessionV2Factory(id="ses_live", project_id="prj0")],
+        "message": [
+            MessageFactory(id="live_msg", session_id="ses_live", data="live"),
+            MessageFactory(id="ghost_msg", session_id="ses_ghost", data="ghost-msg"),
+        ],
+        "part": [
+            PartFactory(id="live_part", message_id="live_msg", session_id="ses_live", data="live"),
+            PartFactory(id="ghost_part", message_id="ghost_msg", session_id="ses_ghost", data="ghost-part"),
+        ],
+        "todo": [
+            TodoFactory(session_id="ses_live", content="live-todo"),
+            TodoFactory(session_id="ses_ghost", content="ghost-todo"),
+        ],
+    }
+
+class TestOrphanEventsInV2:
+
+    def test_event_prune_is_a_noop(self, make_db, config_factory):
+        rows = {"project": [ProjectFactory(id="prj0")], "session": [SessionFactory(id="ses1", project_id="prj0")]}
+        rows["session_v2"] = [SessionV2Factory(id="ses1", project_id="prj0")]
+        rows["event_sequence"] = [{"aggregate_id": "gone", "seq": 1}]
+        rows["event"] = [EventFactory(id="e1", aggregate_id="gone", data="aaaa")]
+        db_path = make_db(rows, schema="v2")
+        assert delete_orphan_events(_config(config_factory, db_path)) == (0, 0)
+        db = Database(db_path)
+        with db.open() as connection:
+            assert connection.execute("SELECT COUNT(*) FROM event_sequence").fetchone()[0] == 1
+
+class TestDeleteLegacyGhosts:
+
+    def test_removes_only_ghost_rows(self, make_db, config_factory):
+        db_path = make_db(_v2_ghost_rows(), schema="v2")
+        report = delete_legacy_ghosts(_config(config_factory, db_path))
+        assert report.sessions == 1
+        assert report.session_ids == ["ses_ghost"]
+        db = Database(db_path)
+        with db.open() as connection:
+            assert connection.execute("SELECT id FROM session").fetchall()[0][0] == "ses_live"
+            assert [row[0] for row in connection.execute("SELECT id FROM message")] == ["live_msg"]
+            assert [row[0] for row in connection.execute("SELECT id FROM part")] == ["live_part"]
+            assert [row[0] for row in connection.execute("SELECT content FROM todo")] == ["live-todo"]
+
+    def test_refuses_when_session_v2_is_empty(self, make_db, config_factory):
+        rows = {"project": [ProjectFactory(id="prj0")], "session": [SessionFactory(id="ses1", project_id="prj0")]}
+        db_path = make_db(rows, schema="v2")
+        assert delete_legacy_ghosts(_config(config_factory, db_path)).sessions == 0
+        db = Database(db_path)
+        with db.open() as connection:
+            assert connection.execute("SELECT COUNT(*) FROM session").fetchone()[0] == 1
+
+    def test_prune_is_opt_in(self, make_db, config_factory):
+        db_path = make_db(_v2_ghost_rows(), schema="v2")
+        cfg = _config(config_factory, db_path)
+        assert prune(cfg).legacy_ghosts.sessions == 0
+        db = Database(db_path)
+        with db.open() as connection:
+            assert connection.execute("SELECT COUNT(*) FROM session").fetchone()[0] == 2
+        assert prune(cfg, do_legacy_ghosts=True).legacy_ghosts.sessions == 1
+        with db.open() as connection:
+            assert connection.execute("SELECT COUNT(*) FROM session").fetchone()[0] == 1
+
+    def test_backup_failure_aborts_before_delete(self, make_db, config_factory, monkeypatch):
+        db_path = make_db(_v2_ghost_rows(), schema="v2")
+        cfg = _config(config_factory, db_path)
+
+        def _boom(*_args, **_kwargs):
+            raise OSError("backup failed")
+
+        monkeypatch.setattr(cleanup_module, "create_backup", _boom)
+        with pytest.raises(OSError):
+            prune(cfg, backup=True, do_legacy_ghosts=True)
+        db = Database(db_path)
+        with db.open() as connection:
+            assert connection.execute("SELECT COUNT(*) FROM session").fetchone()[0] == 2
 

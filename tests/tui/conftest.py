@@ -37,7 +37,7 @@ def run_tui():
 
 @pytest.fixture
 def tui_env(make_db, config_factory, apply_config):
-    def _make(rows: dict | None = None):
+    def _make(rows: dict | None = None, *, schema: str = "v1"):
         default_rows = {
             "project": [ProjectFactory(id="prj0")],
             "session": [
@@ -51,7 +51,7 @@ def tui_env(make_db, config_factory, apply_config):
             ],
             "event": [EventFactory(aggregate_id="ses1", data="abcd")],
         }
-        db_path = make_db(default_rows if rows is None else rows)
+        db_path = make_db(default_rows if rows is None else rows, schema=schema)
         cfg = config_factory(OPENCODE_DATA_DIR=str(db_path.parent), OPENCODE_DB_FILE=db_path.name)
         apply_config(cfg)
         return cfg, db_path

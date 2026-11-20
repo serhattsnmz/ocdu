@@ -10,7 +10,13 @@ from ocdu.model import BackupResult, PruneResult, VacuumResult
 from ocdu.move import TargetProject
 from ocdu.opencode import CliResult
 from ocdu.safety import SafetyStatus
-from tests.factories import EventFactory, MessageFactory, ProjectFactory, SessionFactory
+from tests.factories import (
+    EventFactory,
+    MessageFactory,
+    ProjectFactory,
+    SessionFactory,
+    SessionV2Factory,
+)
 
 def _fake_backup(*_a, **_k) -> BackupResult:
     return BackupResult(path=Path("/b.zip"), db_bytes=1, total_bytes=2, extra_files=0)
@@ -23,10 +29,21 @@ def _rows() -> dict:
         "event": [EventFactory(aggregate_id="ses1", data="abcd")],
     }
 
+def _v2_rows() -> dict:
+    return {
+        "project": [ProjectFactory(id="prj0")],
+        "session": [
+            SessionFactory(id="ses1", project_id="prj0", title="Hello", directory="/d"),
+            SessionFactory(id="ghost", project_id="prj0", title="Ghost", directory="/d"),
+        ],
+        "session_v2": [SessionV2Factory(id="ses1", project_id="prj0", directory="/d")],
+        "message": [MessageFactory(id="gm", session_id="ghost", data="ghost-data")],
+    }
+
 @pytest.fixture
 def cli_env(make_db, config_factory, apply_config):
-    def _make(rows: dict | None = None):
-        db_path = make_db(_rows() if rows is None else rows)
+    def _make(rows: dict | None = None, *, schema: str = "v1"):
+        db_path = make_db(_rows() if rows is None else rows, schema=schema)
         cfg = config_factory(OPENCODE_DATA_DIR=str(db_path.parent), OPENCODE_DB_FILE=db_path.name)
         apply_config(cfg)
         return cfg, db_path
@@ -52,6 +69,7 @@ class TestParser:
     def test_maintenance_commands(self):
         parser = cli._build_parser()
         assert parser.parse_args(["prune", "-y", "-b"]).backup is True
+        assert parser.parse_args(["prune", "--legacy-ghosts"]).legacy_ghosts is True
         assert parser.parse_args(["vacuum", "-f"]).force is True
         assert parser.parse_args(["clean-logs", "-d", "3", "-y"]).days == 3
 
@@ -171,14 +189,14 @@ class TestPruneCommand:
 
     def test_dry_run(self, cli_env, capsys):
         cli_env()
-        assert cli._cmd_prune(NS(yes=False, backup=False)) == 0
+        assert cli._cmd_prune(NS(yes=False, backup=False, legacy_ghosts=False, no_backup=False)) == 0
         assert "Dry-run" in capsys.readouterr().out
 
     def test_confirmed_with_backup(self, cli_env, capsys, monkeypatch):
         cli_env()
         monkeypatch.setattr(cli, "prune", lambda *_a, **_k: PruneResult(orphan_event_sequences=1, orphan_event_bytes=4))
         monkeypatch.setattr(cli, "create_backup", _fake_backup)
-        assert cli._cmd_prune(NS(yes=True, backup=True)) == 0
+        assert cli._cmd_prune(NS(yes=True, backup=True, legacy_ghosts=False, no_backup=False)) == 0
         out = capsys.readouterr().out
         assert "Backup:" in out
         assert "Pruned:" in out
@@ -412,3 +430,124 @@ class TestMainErrorHandling:
         cli_env()
         monkeypatch.setattr(cli, "_cmd_stats", lambda _args: 0)
         assert cli.main(["stats"]) == 0
+
+class TestPruneLegacyGhosts:
+
+    def _args(self, *, yes=True, legacy=True):
+        return NS(yes=yes, backup=False, legacy_ghosts=legacy)
+
+    def _session_count(self, db_path) -> int:
+        import sqlite3
+
+        connection = sqlite3.connect(db_path)
+        try:
+            return connection.execute("SELECT COUNT(*) FROM session").fetchone()[0]
+        finally:
+            connection.close()
+
+    def test_requires_the_opt_in_flag(self, cli_env):
+        _cfg, db_path = cli_env(_v2_rows(), schema="v2")
+        assert cli._cmd_prune(self._args(legacy=False)) == 0
+        assert self._session_count(db_path) == 2
+
+    def test_deletes_ghosts_with_an_automatic_backup(self, cli_env, monkeypatch):
+        _cfg, db_path = cli_env(_v2_rows(), schema="v2")
+        calls = []
+        monkeypatch.setattr(cli, "create_backup", lambda *_a, **_k: calls.append(1) or _fake_backup())
+        assert cli._cmd_prune(self._args()) == 0
+        assert calls == [1]
+        assert self._session_count(db_path) == 1
+
+    def test_backup_is_always_taken(self, cli_env, monkeypatch):
+        _cfg, db_path = cli_env(_v2_rows(), schema="v2")
+        calls = []
+
+        def _record(*_a, **_k):
+            calls.append(1)
+            return _fake_backup()
+
+        monkeypatch.setattr(cli, "create_backup", _record)
+        assert cli._cmd_prune(self._args()) == 0
+        assert calls == [1]
+        assert self._session_count(db_path) == 1
+
+    def test_backup_failure_aborts_before_delete(self, cli_env, monkeypatch):
+        _cfg, db_path = cli_env(_v2_rows(), schema="v2")
+
+        def _boom(*_a, **_k):
+            raise OSError("backup failed")
+
+        monkeypatch.setattr(cli, "create_backup", _boom)
+        with pytest.raises(OSError):
+            cli._cmd_prune(self._args())
+        assert self._session_count(db_path) == 2
+
+class TestDeleteLegacyHint:
+
+    def test_reports_leftover_rows(self, cli_env, monkeypatch, capsys):
+        cli_env(_v2_rows(), schema="v2")
+        monkeypatch.setattr(cli, "delete_session", lambda *_a, **_k: CliResult([], 0, "", ""))
+        monkeypatch.setattr(cli, "_legacy_leftover", lambda _sid: True)
+        assert cli._cmd_delete(NS(session_id="ses1", yes=True)) == 0
+        assert "legacy v1 rows" in capsys.readouterr().out
+
+class TestCheckOutput:
+
+    def test_reports_store_layout_and_leftovers(self, cli_env, monkeypatch, capsys):
+        cli_env(_v2_rows(), schema="v2")
+        monkeypatch.setattr(cli, "integrity_check", lambda *_a: "ok")
+        monkeypatch.setattr(cli, "probe", lambda *_a: SafetyStatus(db_in_use=False, opencode_processes=[]))
+        assert cli._cmd_check(NS()) == 0
+        out = capsys.readouterr().out
+        assert "store: v2" in out
+        assert "database:" in out
+        assert "legacy v1 leftovers: 1 session(s)" in out
+
+class TestUncertainLayoutGuard:
+
+    def _uncertain(self, make_db, config_factory, apply_config):
+        rows = {"project": [ProjectFactory(id="prj0")], "session": [SessionFactory(id="ses1", project_id="prj0")]}
+        db_path = make_db(rows, schema="v2")
+        cfg = config_factory(OPENCODE_DATA_DIR=str(db_path.parent), OPENCODE_DB_FILE=db_path.name)
+        apply_config(cfg)
+        return db_path
+
+    def test_destructive_command_with_yes_is_refused(self, make_db, config_factory, apply_config, capsys):
+        self._uncertain(make_db, config_factory, apply_config)
+        assert cli.main(["vacuum", "--yes", "--force"]) == 1
+        assert "uncertain" in capsys.readouterr().err.lower()
+
+    def test_prune_with_yes_is_refused(self, make_db, config_factory, apply_config, capsys):
+        self._uncertain(make_db, config_factory, apply_config)
+        assert cli.main(["prune", "--yes"]) == 1
+        assert "refusing" in capsys.readouterr().err.lower()
+
+    def test_rename_is_refused(self, make_db, config_factory, apply_config, capsys):
+        self._uncertain(make_db, config_factory, apply_config)
+        assert cli.main(["rename", "ses1", "New"]) == 1
+        assert "refusing" in capsys.readouterr().err.lower()
+
+    def test_checkpoint_is_refused(self, make_db, config_factory, apply_config, capsys):
+        self._uncertain(make_db, config_factory, apply_config)
+        assert cli.main(["checkpoint"]) == 1
+        assert "refusing" in capsys.readouterr().err.lower()
+
+    def test_delete_with_yes_is_refused(self, make_db, config_factory, apply_config, capsys):
+        self._uncertain(make_db, config_factory, apply_config)
+        assert cli.main(["delete", "ses1", "--yes"]) == 1
+        assert "refusing" in capsys.readouterr().err.lower()
+
+    def test_delete_dry_run_stays_available(self, make_db, config_factory, apply_config, capsys):
+        self._uncertain(make_db, config_factory, apply_config)
+        assert cli.main(["delete", "ses1"]) == 0
+        assert "Dry-run" in capsys.readouterr().out
+
+    def test_dry_run_stays_available(self, make_db, config_factory, apply_config, capsys):
+        self._uncertain(make_db, config_factory, apply_config)
+        assert cli.main(["vacuum"]) == 0
+        assert "Dry-run" in capsys.readouterr().out
+
+    def test_read_only_commands_keep_working(self, make_db, config_factory, apply_config, capsys):
+        self._uncertain(make_db, config_factory, apply_config)
+        assert cli.main(["sessions"]) == 0
+        assert "Sessions" in capsys.readouterr().out

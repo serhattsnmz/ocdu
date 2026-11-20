@@ -47,6 +47,82 @@ class SessionFactory(factory.Factory):
     tokens_output = 0
     tokens_reasoning = 0
 
+class SessionV2Factory(factory.Factory):
+    """Build a ``session_v2`` row."""
+
+    class Meta:
+        model = dict
+
+    id = factory.Sequence(lambda n: f"ses{n}")
+    project_id = "prj0"
+    workspace_id = None
+    parent_id = None
+    slug = factory.Sequence(lambda n: f"slug-{n}")
+    directory = WORK_DIR
+    path = ""
+    title = factory.Sequence(lambda n: f"Session {n}")
+    version = "2.3.2"
+    cost = 0.0
+    tokens_input = 0
+    tokens_output = 0
+    tokens_reasoning = 0
+    time_created = BASE_TIME
+    time_updated = BASE_TIME
+
+class SessionPartFactory(factory.Factory):
+    """Build a ``session_part`` row."""
+
+    class Meta:
+        model = dict
+
+    message_id = "sm0"
+    session_id = "ses0"
+    ordinal = factory.Sequence(lambda n: n)
+    type = "text"
+    call_id = None
+    time_created = BASE_TIME
+    time_updated = BASE_TIME
+    data = '{"type": "text", "text": "hello"}'
+
+class SessionInboxFactory(factory.Factory):
+    """Build a ``session_inbox`` row."""
+
+    class Meta:
+        model = dict
+
+    id = factory.Sequence(lambda n: f"inb{n}")
+    session_id = "ses0"
+    type = "user"
+    payload = '{"text": "hi"}'
+    delivery = None
+    enqueued_seq = 0
+    time_created = BASE_TIME
+
+class InstructionEntryFactory(factory.Factory):
+    """Build an ``instruction_entry`` row."""
+
+    class Meta:
+        model = dict
+
+    session_id = "ses0"
+    key = "k"
+    value = "v"
+    removed = 0
+    time_created = BASE_TIME
+    time_updated = BASE_TIME
+
+class InstructionStateFactory(factory.Factory):
+    """Build an ``instruction_state`` row."""
+
+    class Meta:
+        model = dict
+
+    session_id = "ses0"
+    epoch_start = 0
+    through_seq = 0
+    initial_values = "{}"
+    current_values = "{}"
+
 class MessageFactory(factory.Factory):
     """Build a ``message`` row."""
 

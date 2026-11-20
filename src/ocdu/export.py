@@ -57,8 +57,9 @@ def _format_message(message: dict, options: TranscriptOptions) -> str:
         result += "## User\n\n"
     elif options.assistant_metadata:
         agent = str(info.get("agent", "")).title()
-        model = info.get("modelID") or (info.get("model") or {}).get("modelID", "")
-        provider = info.get("providerID") or (info.get("model") or {}).get("providerID", "")
+        model_info = info.get("model") if isinstance(info.get("model"), dict) else {}
+        model = info.get("modelID") or model_info.get("modelID") or model_info.get("id", "")
+        provider = info.get("providerID") or model_info.get("providerID", "")
         model_label = f"{provider}/{model}" if provider else model
         duration = _format_duration(
             (info.get("time") or {}).get("created"), (info.get("time") or {}).get("completed")
@@ -105,13 +106,9 @@ def to_markdown(session: dict, messages: list[dict], options: TranscriptOptions)
         lines.append("---\n")
     return "\n".join(lines)
 
-def _load_session(connection: sqlite3.Connection, session_id: str) -> dict | None:
+def _load_session(db: Database, connection: sqlite3.Connection, session_id: str) -> dict | None:
     """Load one session row as a dict, or ``None`` when missing."""
-    row = connection.execute(
-        "SELECT id, title, directory, time_created, time_updated FROM session WHERE id = ?",
-        (session_id,),
-    ).fetchone()
-    return dict(row) if row else None
+    return db.session_row(connection, session_id)
 
 def safe_filename(name: str, fallback: str) -> str:
     """Turn a session title into a safe file name stem."""
@@ -129,7 +126,7 @@ def export_markdown(
     options = options or TranscriptOptions()
     db = Database(config.db_path)
     with db.open() as connection:
-        session = _load_session(connection, session_id)
+        session = _load_session(db, connection, session_id)
         if session is None:
             raise ValueError(f"session not found: {session_id}")
         messages = load_session_messages(connection, session_id)
@@ -146,7 +143,7 @@ def export_json(
     """Write an OpenCode-compatible JSON export for one session (via the CLI)."""
     result = export_session_json(config, session_id, directory)
     if not result.ok or not result.stdout.strip():
-        raise RuntimeError(result.stderr.strip() or "opencode export failed")
+        raise RuntimeError(result.stderr.strip() or "opencode session export failed")
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_text(result.stdout, encoding="utf-8")
     return dest
