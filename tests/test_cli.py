@@ -56,6 +56,10 @@ class TestParser:
         with pytest.raises(SystemExit):
             cli._build_parser().parse_args(["--version"])
 
+    def test_version_matches_package_metadata(self):
+        from importlib.metadata import version
+        assert cli.__version__ == version("ocdu")
+
     def test_no_command_is_none(self):
         assert cli._build_parser().parse_args([]).command is None
 
@@ -248,7 +252,11 @@ class TestOtherMaintenanceCommands:
         monkeypatch.setattr(cli, "integrity_check", lambda *_a: "ok")
         monkeypatch.setattr(cli, "probe", lambda *_a: SafetyStatus(False, []))
         assert cli._cmd_check(NS()) == 0
-        assert "integrity_check: ok" in capsys.readouterr().out
+        out = capsys.readouterr().out
+        assert f"ocdu: {cli.__version__}" in out
+        assert "runtime:" in out
+        assert "package:" in out
+        assert "integrity_check: ok" in out
 
     def test_checkpoint(self, cli_env, monkeypatch):
         cli_env()

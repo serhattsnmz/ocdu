@@ -1,6 +1,6 @@
 [project]
 name = "ocdu"
-version = "0.1.0"
+version = "1.0.1"
 description = "ncdu-like TUI to inspect and safely clean OpenCode data"
 readme = "README.md"
 license = "GPL-3.0-only"

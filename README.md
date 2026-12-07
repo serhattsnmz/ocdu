@@ -57,7 +57,10 @@ ocdu --help
 The equivalent `make` targets: `make venv-install` installs into the project
 virtualenv (`.venv`), `make venv-install-dev` is an editable install for
 development, and `make tool-install` installs the global uv tool (remove it with
-`make tool-uninstall`).
+`make tool-uninstall`). A tool install is a snapshot: after pulling new code,
+run `make tool-install` again (`--force` refreshes it) or the `ocdu` on your
+`PATH` keeps running the old build. `ocdu check` prints the version, the Python
+runtime and the loaded package directory so a stale install is easy to spot.
 
 ## Usage
 
@@ -69,7 +72,7 @@ uv run ocdu footprint                    # size of every data root
 uv run ocdu dirs [-n N]                  # session data size by directory
 uv run ocdu sessions [--flat] [-n N]     # session sizes (children included)
 uv run ocdu orphans                      # provably-orphaned data
-uv run ocdu check                        # integrity check + environment probe
+uv run ocdu check                        # version, runtime, integrity, environment
 
 # maintenance
 uv run ocdu delete <sessionID> [--yes]   # delete via `opencode session delete`
@@ -175,7 +178,8 @@ When `OPENCODE_DB` is set, ocdu also passes `--standalone` to every
 In fact every call exports the resolved path as `OPENCODE_DB` to the
 subprocess, and a non-default database (another channel, a custom file) also
 gets `--standalone`, so the CLI can never operate on a different copy than the
-one ocdu reads. `ocdu check` prints the resolved path and its source.
+one ocdu reads. `ocdu check` prints the version, the Python runtime and the
+loaded package directory, then the resolved database path and its source.
 | Key | Default | Purpose |
 |---|---|---|
 | `OPENCODE_DATA_DIR` | `~/.local/share/opencode` | OpenCode data root |

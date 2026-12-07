@@ -277,6 +277,9 @@ def _cmd_backup(_args: argparse.Namespace) -> int:
 
 def _cmd_check(_args: argparse.Namespace) -> int:
     """Run the database integrity check and environment probe."""
+    print(f"ocdu: {__version__}")
+    print(f"runtime: {sys.executable}")
+    print(f"package: {Path(__file__).resolve().parent}")
     print(f"database: {config.db_path} ({config.db_path_source})")
     print(f"store: {_store_mode() or 'missing'}")
     print(f"integrity_check: {integrity_check(config)}")
